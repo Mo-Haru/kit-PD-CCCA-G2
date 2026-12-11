@@ -39,11 +39,32 @@ async function person(browser, name) {
 }
 
 async function statusText(page) {
-  return page.evaluate(() => {
-    const alert = document.querySelector("#site-alert");
-    if (alert && !alert.hidden) return document.querySelector("#site-alert-text").textContent || "";
-    return document.querySelector("#status")?.textContent || "";
-  });
+  // ロック（PR2）で画面を読み込み直している途中は、評価が中断されることがある。少し待って読み直す。
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      return await page.evaluate(() => {
+        const alert = document.querySelector("#site-alert");
+        if (alert && !alert.hidden) return document.querySelector("#site-alert-text").textContent || "";
+        return document.querySelector("#status")?.textContent || "";
+      });
+    } catch (_error) {
+      await page.waitForTimeout(300);
+    }
+  }
+  return "";
+}
+
+// 表示欄（#status）に、期待する文言が出るまで待つ。ロックでの読み込み直しをまたいでも待ち続ける。
+async function waitStatusAcrossReload(page, pattern, timeout = 15000) {
+  const until = Date.now() + timeout;
+  while (Date.now() < until) {
+    try {
+      const text = await page.evaluate(() => document.querySelector("#status")?.textContent || "");
+      if (pattern.test(text)) return text;
+    } catch (_error) { /* 読み込み直しの途中 */ }
+    await page.waitForTimeout(300);
+  }
+  return "";
 }
 
 // 開いた直後は自動で解除しない（PR1）。「回答の暗号化を解除」が押せるようになったら押して、解除を始める。
@@ -316,6 +337,32 @@ async function lineCallback(body, signature) {
   await openAnswers(A.page);
   record(S5, "ログインし直して解除すると、保存済みの回答は残っている（保存していない入力は戻らない）",
     await A.page.inputValue("#freeText") === SAVED_TEXT, await statusText(A.page));
+  // タブ間の知らせが届かず、サーバーだけでログインが切れた場合：保存しようとした時点でサーバーの拒否でロックし、
+  // PR #19 のやり直しの表示（入力を画面に残す）にはならない（方針A：ロック後に平文を残さない）。
+  await A.page.fill("#freeText", UNSAVED_TEXT);
+  await A.page.evaluate(() => fetch("/api/v1/auth/logout", {
+    method: "POST", credentials: "same-origin",
+    headers: { "X-CSRF-Token": decodeURIComponent((document.cookie.match(/(?:^|; )wn_csrf=([^;]+)/) || [])[1] || ""), Accept: "application/json" },
+  }));
+  // 入力（fill）で送られる操作の記録が先にサーバーに断られると、保存を押す前にロックしていることがある
+  // （ログアウト後の最初の通信でロックする。どちらでも、平文を残さないことを確かめる）。
+  await A.page.click("#saveAnswers", { timeout: 3000 }).catch(() => {});
+  await A.page.waitForFunction(() => Boolean(document.querySelector("#lock-notice")), null, { timeout: 15000 }).catch(() => {});
+  await A.page.waitForLoadState("load").catch(() => {});
+  const silent = await A.page.evaluate(() => ({
+    notice: document.querySelector("#lock-notice")?.textContent || "",
+    free: document.querySelector("#freeText")?.value ?? null,
+    recovery: document.querySelector("#unlock-here")?.textContent.includes("もう一度本人確認") || false,
+    body: document.querySelector("#main").textContent.includes("保存していない入力の文章"),
+  }));
+  record(S5, "サーバーだけでログインが切れても、次の通信（保存、または入力による操作の記録）でロックし、入力を残すやり直しにはならない",
+    silent.notice !== "" && silent.free === "" && !silent.recovery && !silent.body, JSON.stringify(silent));
+  await A.page.goto(`${BASE}/auth`);
+  await A.page.waitForFunction(() => !document.querySelector("#login").disabled);
+  await A.page.click("#login");
+  await A.page.waitForURL(`${BASE}/`, { timeout: 20000 });
+  await openAnswers(A.page);
+  record(S5, "そのあとも、保存済みの回答は残っている", await A.page.inputValue("#freeText") === SAVED_TEXT, await statusText(A.page));
 
   // ── 6. 画面を開いた直後のメニュー、端末移行の完了の表示 ──
   const S6 = "6 メニューと端末移行";
@@ -408,8 +455,8 @@ async function lineCallback(body, signature) {
   await waitStatus(N, "復号できました");
   await N.click("#target-finalize");
   await waitStatus(N, "移行を完了しました");
-  await A.page.waitForFunction(() => document.querySelector("#status").textContent.includes("ログインが終了しました")
-    || document.querySelector("#status").textContent.includes("移行が完了しました"), null, { timeout: 10000 }).catch(() => {});
+  // 古い端末は、ログインの失効を知ると、鍵と表示を消して読み込み直す（PR2）。読み込み直したあとの表示を待つ。
+  await waitStatusAcrossReload(A.page, /ログインが終了しました|移行が完了しました/);
   record(S6, "新しい端末で移行を完了すると、古い端末の画面にも終了が出る",
     /ログインが終了しました|移行が完了しました/.test(await statusText(A.page)), await statusText(A.page));
   await N.goto(`${BASE}/answers`);
