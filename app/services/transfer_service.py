@@ -30,7 +30,6 @@ from app.services.support import (
     fail,
     iso,
     load_login,
-    require_reauth,
 )
 
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -62,8 +61,11 @@ def _codes_match(stored: str | None, given) -> bool:
 
 
 def _source():
+    # 移行元の手続き（状態の確認、承認、鍵束の送信）は、鍵を解除しているログインセッションで行う。
+    # 開始には、別に、この操作のための本人確認が要る（start_migration）。
+    from app.services.key_session_service import require_unlocked
     user, session_row, passkey = load_login()
-    require_reauth(session_row)
+    require_unlocked(session_row)
     return user, session_row, passkey
 
 
@@ -164,10 +166,13 @@ def _view(row: DeviceMigration, *, include_code: bool) -> dict:
     return body
 
 
-def start_migration() -> dict:
+def start_migration(body: dict) -> dict:
+    from app.services.auth_service import require_step_up
     from app.services.support import enforce_rate
+    expect_fields(body, {"step_up"})
     enforce_rate("migration")
     user, session_row, passkey = _source()
+    require_step_up(body, "transfer_start", "", user, session_row, passkey)
     now = utcnow()
     row = DeviceMigration(
         user_id=user.id,
@@ -381,8 +386,10 @@ def finish_target_passkey(body: dict) -> dict:
 
 
 def _target_session(migration_id: str):
+    from app.services.key_session_service import require_unlocked
     user, session_row, passkey = load_login()
-    require_reauth(session_row)
+    # 移行先は、新しいパスキーで鍵を解除したログインセッションで進める。
+    require_unlocked(session_row)
     row = db.session.get(DeviceMigration, migration_id)
     if row is None or row.user_id != user.id:
         fail("not_found", 404, "移行手続きが見つかりません。", actor_id=user.id)
@@ -406,10 +413,10 @@ def acknowledge_decrypt(migration_id: str, body: dict) -> dict:
 
 
 def finalize(migration_id: str, body: dict) -> dict:
-    expect_fields(body, {"confirmed"})
+    expect_fields(body, {"confirmed", "step_up"})
     if body.get("confirmed") is not True:
         fail("confirmation_required", 400, "復号できたことを確認してから完了してください。")
-    user, _session_row, passkey, row = _target_session(migration_id)
+    user, session_row, passkey, row = _target_session(migration_id)
     if row.decrypt_confirmed_at is None:
         fail("decrypt_unconfirmed", 409,
              "新しいパスキーで保管用鍵と既存データを開けたことを確認してから完了してください。古いパスキーは無効化していません。",
@@ -417,6 +424,9 @@ def finalize(migration_id: str, body: dict) -> dict:
     source = db.session.get(PasskeyCredential, row.source_passkey_id)
     if source is None or source.revoked_at is not None or source.user_id != user.id:
         fail("migration_state", 409, "移行元のパスキーを確認できません。", actor_id=user.id)
+    # 古いパスキーを無効化する前に、この移行の完了のための本人確認（新しいパスキー）を求める。
+    from app.services.auth_service import require_step_up
+    require_step_up(body, "transfer_finalize", row.id, user, session_row, passkey)
     # 取消と同時でも、どちらか一方だけが成立する。完了できたときだけ移行元を無効化する。
     if not _move(row, ("target_ready",), "finalized"):
         fail("migration_state", 409, "移行が取り消されたか状態が変わったため、完了できませんでした。古いパスキーは無効化していません。",
@@ -429,6 +439,8 @@ def finalize(migration_id: str, body: dict) -> dict:
             AuthSession.revoked_at.is_(None),
         ).values(revoked_at=now)
     )
+    from app.services.key_session_service import revoke_for_passkey
+    revoke_for_passkey(source.id, "migrated", now)
     audit("migration_finalized", "passkey", source.id, "success", actor_id=user.id)
     db.session.commit()
     return {"ok": True, "status": "finalized", "revoked_passkey_id": source.id}

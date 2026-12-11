@@ -115,7 +115,10 @@ def _prune_history(user_id: str, newest: int) -> None:
 
 
 def save_answer(body: dict) -> dict:
-    user, _session, _passkey = load_login()
+    from app.services.key_session_service import require_unlocked
+    user, session_row, _passkey = load_login()
+    # 鍵の解除が切れたタブ（ロックの通知を受け損ねた古いタブなど）からは保存させない。
+    require_unlocked(session_row)
     expect_fields(body, FIELDS)
     rate_ident = f"user:{user.id}"
     ensure_rate_bucket("answer_save", rate_ident)

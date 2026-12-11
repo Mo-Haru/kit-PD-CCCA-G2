@@ -1,5 +1,5 @@
 import {
-  api, getUnlockState, loadAnswerDocument, openOwnerCopy, openReceivedShare, unlock,
+  api, getUnlockState, loadAnswerDocument, openOwnerCopy, openReceivedShare, postWithStepUp, restoreUnlock, unlock,
 } from "./client.mjs";
 import { entriesFromPayload, fillAnswerList } from "./crypto.mjs";
 import { toIso } from "./family-share-flow.mjs";
@@ -123,12 +123,14 @@ async function syncAccess() {
     syncFamilyControls();
     return session;
   }
+  // 別の画面で解除していれば、パスキーの確認なしで鍵を戻す。
+  if (!getUnlockState().unlocked && !needsReauth) await restoreUnlock();
   if (getUnlockState().unlocked && !answersReady && !needsReauth) {
     const loaded = await loadAnswerDocument();
     decryptedAnswers = loaded.document;
     answersReady = true;
   }
-  node("lock-state").textContent = `${session.display_name} さん：暗号化された回答を開くときと、招待を作るときに、パスキーで本人確認をします。`;
+  node("lock-state").textContent = `${session.display_name} さん：暗号化された回答を開くときに、パスキーで解除します（解除は、ほかの画面へ移っても、操作のない時間が15分になるまで続きます）。家族の最終承認と共有期限の延長では、そのたびに本人確認をします。`;
   syncFamilyControls();
   return session;
 }
@@ -257,8 +259,7 @@ async function unlockFamily() {
 }
 
 async function createInvitation(withQr) {
-  // 招待を作る前に、パスキーの本人確認をする。
-  if (!answersReady || !getUnlockState().unlocked) await unlockFamily();
+  // 招待リンクの作成には、本人確認は要らない（家族に登録するには、最終承認での本人確認が要る）。
   const created = await api("/api/v1/family/invitations", { method: "POST", body: { kind: "open" } });
   const link = new URL(created.invite_path, location.origin);
   link.hash = `token=${created.token}`;
@@ -338,10 +339,8 @@ function buildOwnDetail(share) {
     expiryField.append(expiryLabel, expiry);
     expiryPanel.append(expiryField, button("変更を保存", async () => {
       try {
-        await api(`/api/v1/family/shares/${share.id}/expiry`, {
-          method: "POST",
-          body: { expires_at: toIso(expiry.value) },
-        });
+        // 期限を延ばすときは、サーバーが本人確認を求めるので、この共有・この期限のための本人確認をして送り直す。
+        await postWithStepUp(`/api/v1/family/shares/${share.id}/expiry`, { expires_at: toIso(expiry.value) });
         expiryPanel.hidden = true;
         node("family-detail-status").textContent = "共有期限を変更しました。受信者の次の取得から反映されます。";
         await refresh();
@@ -397,9 +396,8 @@ async function refresh() {
           show("申請した家族から受け取った確認コードを入力してください。", true);
           return;
         }
-        const result = await api(`/api/v1/family/invitations/${invitation.id}/confirm`, {
-          method: "POST", body: { code: code.value },
-        });
+        // 家族の最終承認には、この招待・このコードのための本人確認が要る。
+        const result = await postWithStepUp(`/api/v1/family/invitations/${invitation.id}/confirm`, { code: code.value });
         show(`${result.recipient_display_name || "家族"} さんを家族に追加しました。`);
         await refresh();
       }));

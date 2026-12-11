@@ -109,11 +109,13 @@ try {
   stage = "family invite / selected encrypted shares / recipient decryption";
   const invitation = await a.api("/api/v1/family/invitations", { method: "POST", body: { kind: "open" } });
   const requested = await use("B").api("/api/v1/family/invitations/request", { method: "POST", body: { token: invitation.token } });
+  // 最終承認には、この招待・このコードのための本人確認が要る（postWithStepUp がパスキーで確認して送り直す）。
   await assert.rejects(use("A").api(`/api/v1/family/invitations/${invitation.invitation.id}/confirm`, { method: "POST", body: {} }),
+    error => error.status === 403 && error.code === "step_up_required");
+  await assert.rejects(use("A").postWithStepUp(`/api/v1/family/invitations/${invitation.invitation.id}/confirm`, {}),
     error => error.status === 400);
-  const connection = await use("A").api(`/api/v1/family/invitations/${invitation.invitation.id}/confirm`, {
-    method: "POST", body: { code: requested.confirmation.code },
-  });
+  const connection = await use("A").postWithStepUp(`/api/v1/family/invitations/${invitation.invitation.id}/confirm`,
+    { code: requested.confirmation.code });
   const context = { connectionId: connection.connection_id, recipientUserId: accounts.B.user_id, recipientKeyId: accounts.B.encryption_key_id };
   const saved = await a.loadAnswerDocument();
   const shares = [];

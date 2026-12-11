@@ -43,7 +43,7 @@ WebAuthnChallengeはflow_binding_hashで開始ブラウザと結び付ける。
 from app.extensions import db
 from app.models.base import utcnow
 from app.models.user import PasskeyCredential, User
-from app.models.auth import AuthSession, WebAuthnChallenge
+from app.models.auth import AuthSession, KeySession, WebAuthnChallenge
 from app.models.document import (
     PrivateAnswerDocument,
     RecoveryKeyEnvelope,
@@ -81,7 +81,7 @@ from app.models.protection import (
 
 __all__ = [
     "db", "utcnow", "User", "PasskeyCredential", "WebAuthnChallenge",
-    "AuthSession", "UserDataKey", "UserKeyEnvelope", "PrivateAnswerDocument",
+    "AuthSession", "KeySession", "UserDataKey", "UserKeyEnvelope", "PrivateAnswerDocument",
     "SharedSnapshot", "QuestionCategory", "Question", "QuestionOption",
     "GlossaryTerm", "QuestionGlossaryTerm", "AuditLog", "RecoveryKeyEnvelope",
     "ExternalAccount", "NotificationSetting", "NotificationDelivery", "ShareRecipient",

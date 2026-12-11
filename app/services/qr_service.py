@@ -27,8 +27,8 @@ from app.services.support import (
     iso,
     load_login,
     parse_iso,
-    require_reauth,
 )
+from app.services.key_session_service import require_unlocked
 
 SHARE_ID = re.compile(r"^[A-Za-z0-9_-]{43}$")
 CREATE_FIELDS = {"id", "mode", "expires_at", "public_key", "start_token_hash", "version", "owner_secret"}
@@ -127,7 +127,7 @@ def _status(share: QrShare, now=None) -> str:
 
 def create_share(body: dict) -> dict:
     user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    require_unlocked(session_row)
     expect_fields(body, CREATE_FIELDS)
     admit_new_share(user.id)
     mode = body.get("mode")
@@ -195,7 +195,7 @@ def _owned(share_id: str, user_id: str) -> QrShare:
 
 def update_share(share_id: str, body: dict) -> dict:
     user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    require_unlocked(session_row)
     expect_fields(body, UPDATE_FIELDS)
     share = _owned(share_id, user.id)
     now = utcnow()
@@ -224,7 +224,7 @@ def update_share(share_id: str, body: dict) -> dict:
 
 def stop_share(share_id: str) -> dict:
     user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    require_unlocked(session_row)
     share = _owned(share_id, user.id)
     if share.stopped_at is None:
         share.stopped_at = utcnow()
@@ -234,9 +234,9 @@ def stop_share(share_id: str) -> dict:
 
 
 def change_expiry(share_id: str, body: dict) -> dict:
-    user, session_row, _passkey = load_login()
-    require_reauth(session_row)
-    expect_fields(body, EXPIRY_FIELDS)
+    user, session_row, passkey = load_login()
+    require_unlocked(session_row)
+    expect_fields(body, EXPIRY_FIELDS | {"step_up"})
     share = _owned(share_id, user.id)
     if share.mode not in MAX_SECONDS:
         fail("invalid_mode", 400, "緊急用QRの期限は変更できません。", actor_id=user.id)
@@ -250,6 +250,10 @@ def change_expiry(share_id: str, body: dict) -> dict:
     # 停止済みは期限を変えても有効に戻らないので数えない。
     if share.stopped_at is None:
         require_capacity_to_revive(user.id, share.expires_at, expires)
+    if share.expires_at is None or expires > share.expires_at:
+        # 期限の延長は、リンクを持つ人が見られる期間を広げるので、このQR・この期限のための本人確認が要る。
+        from app.services.auth_service import require_step_up
+        require_step_up(body, "extend_share", share.id, user, session_row, passkey)
     share.expires_at = expires
     audit("qr_expiry_changed", "qr_share", share.id, "success", actor_id=user.id)
     db.session.commit()

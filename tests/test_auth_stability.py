@@ -22,7 +22,7 @@ from app.extensions import db
 from app.models import AuditLog, WebAuthnChallenge, utcnow
 from app.services.support import b64encode
 from config import TestingConfig
-from tests.test_protection import ORIGIN, login, post, register, unlock
+from tests.test_protection import ORIGIN, login, post, register, unlock, with_step_up
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -149,7 +149,7 @@ def test_malformed_response_consumes_no_challenge(client):
 def test_add_passkey_challenge_is_bound_to_the_login_session(client):
     from tests.soft_passkey import SoftPasskey
     passkey, _created, _public = register(client)
-    options = post(client, "/api/v1/auth/passkeys/options").get_json()
+    options = post(client, "/api/v1/auth/passkeys/options", with_step_up(client, "add_passkey", "", {})).get_json()
     second = SoftPasskey()
     credential = second.register(options["public_key"], ORIGIN)
     post(client, "/api/v1/auth/logout")

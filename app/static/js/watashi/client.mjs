@@ -26,6 +26,10 @@ import {
   wrapStorageKey,
 } from "./crypto.mjs";
 import { outcomeOf, reportClientEvent, userActivation } from "./diagnostics.mjs";
+import { clearSiteAlert, notify } from "./site-alert.mjs";
+import {
+  createIdbStore, persistVault, restoreVault, sessionTimes, unavailableStore,
+} from "./vault-session.mjs";
 
 const vault = {
   storageKey: null,
@@ -43,10 +47,11 @@ export function getUnlockState() {
   };
 }
 
+// 鍵の複製を返す（ロックで元の鍵を0で上書きしても、渡した先の処理を壊さないように）。
 export function unlockedKeyMaterial() {
   if (!(vault.storageKey instanceof Uint8Array)) return null;
   return {
-    storageKey: vault.storageKey,
+    storageKey: vault.storageKey.slice(),
     dataKeyId: vault.dataKeyId,
     userId: vault.userId,
   };
@@ -75,6 +80,11 @@ export async function api(path, options = {}) {
     error.code = payload.error;
     error.status = response.status;
     error.payload = payload;
+    // サーバーが「解除が切れた」「ログインが切れた」と答えたら、このページの鍵も捨てる
+    // （ロックの通知を受け損ねた古いタブでも、保護された操作を続けられないように）。
+    if (!options.skipLockCheck && vault.storageKey && ["reauth_required", "unauthenticated"].includes(error.code)) {
+      await lockVault(error.code === "unauthenticated" ? "logout" : "expired", { notifyServer: false });
+    }
     throw error;
   }
   return payload;
@@ -199,15 +209,349 @@ function supersededError() {
 
 function wipeVault() {
   vaultEpoch += 1;
-  // 鍵の参照を手放す。ここでは0で上書きしない。進行中の処理（パスキーの追加や端末移行）が
-  // 同じバイト列を参照していると、0の鍵を包んだ封筒を保存してしまうおそれがあるため。
-  // 上書きは、参照の受け渡しを複製に改める PR2 で行う。JavaScriptでは複製まで消せる保証はない。
+  // 鍵のバイト列を0で上書きしてから手放す。鍵を使う処理は、始めるときに複製を受け取る（currentKeys）ので、
+  // 進行中の処理が0の鍵で暗号化することはない。JavaScriptでは、GCが作った複製まで消せる保証はない。
+  for (const name of ["storageKey", "receivePrivate"]) {
+    if (vault[name] instanceof Uint8Array) vault[name].fill(0);
+  }
   vault.storageKey = null;
   vault.dataKeyId = null;
   vault.userId = null;
   vault.receivePrivate = null;
   vault.receivePublic = null;
   vault.receiveKeyId = null;
+}
+
+// ---- 鍵の解除状態（方式B′）：画面を移っても保ち、15分の無操作・4時間でロックする ----
+// サーバーの鍵片（S）は、ログインセッションの間、無操作15分以内・解除から4時間以内だけ返る。
+// サーバーが S を消しても、このページのメモリに取り出した鍵は消えないので、ブラウザ側でも捨てる（lockVault）。
+
+const FRESH_MS = 5 * 1000; // 直前の確認からこの時間内なら、サーバーへ確かめ直さない
+const WARN_MS = 60 * 1000; // ロックの1分前に知らせる
+const ACTIVITY_MS = 60 * 1000; // 利用者の操作を知らせる間隔の下限
+
+let keySession = null; // { id, idleExpiresAt, absoluteExpiresAt, checkedAt }（ミリ秒）
+let pageHadKeys = false; // このページで鍵を使った（ロックしたら、表示を消して読み込み直す）
+let lastActivitySent = 0;
+let timer = null;
+let warned = false;
+
+const runtime = browserRuntime();
+let store = runtime ? createIdbStore(globalThis.indexedDB) : unavailableStore;
+
+// 試験用：保存先を差し替える（Node には IndexedDB がないため）。画面のコードからは使わない。
+export function setVaultStoreForTest(next) {
+  store = next || unavailableStore;
+}
+
+// 実際のブラウザの http(s) のページだけで、保存・タブ間の通知・タイマー・操作の監視を使う。
+// Node 上の試験（location を一部だけ模した環境）では使わない。
+function browserRuntime() {
+  const win = globalThis.window;
+  if (!win || typeof win.addEventListener !== "function" || typeof globalThis.document?.addEventListener !== "function") {
+    return null;
+  }
+  if (!/^https?:$/.test(globalThis.location?.protocol || "") || !globalThis.indexedDB) return null;
+  return { win, doc: globalThis.document };
+}
+
+function needUnlockError() {
+  return new Error("先にパスキーで鍵を解除してください。");
+}
+
+function lockedError() {
+  const error = new Error("鍵の解除が切れたため、ロックしました。もう一度、パスキーで解除してください。");
+  error.code = "reauth_required";
+  error.status = 403;
+  return error;
+}
+
+// 鍵を使う処理の入口。解除の期限を確かめてから、鍵の複製を返す。
+async function currentKeys() {
+  await assertFresh();
+  if (!(vault.storageKey instanceof Uint8Array)) throw needUnlockError();
+  return {
+    epoch: vaultEpoch,
+    storageKey: vault.storageKey.slice(),
+    dataKeyId: vault.dataKeyId,
+    userId: vault.userId,
+    receivePrivate: vault.receivePrivate instanceof Uint8Array ? vault.receivePrivate.slice() : null,
+    receivePublic: vault.receivePublic,
+    receiveKeyId: vault.receiveKeyId,
+  };
+}
+
+// 鍵を使う処理の出口。途中でロック・ログアウトしたら、結果（平文や送信）を使わない。
+function stillCurrent(keys) {
+  if (keys.epoch !== vaultEpoch) throw lockedError();
+}
+
+// 解除が有効かを、復号・暗号化の直前に確かめる。サーバーの鍵片がない古い形（試験の模擬など）では確かめない。
+async function assertFresh() {
+  if (!keySession || !(vault.storageKey instanceof Uint8Array)) return;
+  const now = Date.now();
+  if (now >= keySession.absoluteExpiresAt) {
+    await lockVault("absolute");
+    throw lockedError();
+  }
+  if (now - keySession.checkedAt < FRESH_MS && now < keySession.idleExpiresAt) return;
+  await refreshStatus();
+  if (!(vault.storageKey instanceof Uint8Array)) throw lockedError();
+}
+
+// サーバーに解除の状態を確かめ、期限を更新する。切れていればロックする。
+async function refreshStatus() {
+  if (!keySession) return false;
+  const id = keySession.id;
+  const epoch = vaultEpoch;
+  let status;
+  try {
+    status = await api("/api/v1/auth/key-session/status", { method: "POST", body: { key_session_id: id } });
+  } catch (error) {
+    if (error.status === 401) { await lockVault("logout", { notifyServer: false }); return false; }
+    // 通信できないときは、手元の期限を過ぎていればロックする（安全側）。
+    if (keySession && Date.now() >= keySession.idleExpiresAt) await lockVault("idle", { notifyServer: false });
+    throw error;
+  }
+  if (epoch !== vaultEpoch || !keySession || keySession.id !== id) return false;
+  if (!status.active) {
+    // 手元の期限も過ぎていれば、無操作（または4時間）による期限切れとして知らせる。
+    const now = Date.now();
+    const reason = now >= keySession.absoluteExpiresAt ? "absolute" : now >= keySession.idleExpiresAt ? "idle" : "expired";
+    await lockVault(reason, { notifyServer: false });
+    return false;
+  }
+  keySession = sessionTimes(status.key_session);
+  schedule();
+  return true;
+}
+
+// ロック。端末上の鍵と表示を捨て、保存した解除状態を消し、ほかのタブに知らせ、サーバーの鍵片も消す。
+// サーバー側の失効と、ここで行う端末上の破棄は別の処理で、どちらかが失敗しても、もう一方は行う。
+export async function lockVault(reason = "manual", {
+  notifyServer = true, broadcast = true, removeAll = false, reloadPage = true,
+} = {}) {
+  const id = keySession?.id;
+  const hadKeys = pageHadKeys || vault.storageKey instanceof Uint8Array;
+  wipeVault();
+  keySession = null;
+  pageHadKeys = false;
+  stopTimer();
+  // 消すのは、このページの解除状態の記録だけ（ログアウトとアカウントの切り替えでは全部）。
+  // IDを持っていないページが、別のタブの新しい記録を消さないようにする。
+  if (removeAll || id) {
+    try { await store.remove(removeAll ? undefined : id); } catch (_error) { /* 保存がない・使えない */ }
+  }
+  if (broadcast) signalTabs({ type: removeAll ? "logout" : "lock", keySessionId: id || null });
+  if (notifyServer && id) {
+    api("/api/v1/auth/key-session/lock", { method: "POST", body: {}, skipLockCheck: true }).catch(() => {});
+  }
+  if (hadKeys && reloadPage) showLocked(reason);
+}
+
+// 表示していた平文を消して、ページを読み込み直す（ページの変数に残った回答も捨てる）。
+function showLocked(reason) {
+  if (!runtime) return;
+  try { globalThis.sessionStorage?.setItem("watashi-lock-reason", reason); } catch (_error) { /* 表示だけの情報 */ }
+  const main = runtime.doc.querySelector("#main");
+  if (main) {
+    const note = runtime.doc.createElement("p");
+    note.textContent = "鍵をロックしました。表示していた回答を消して、ページを読み込み直しています…";
+    main.replaceChildren(note);
+  }
+  globalThis.location.reload();
+}
+
+const LOCK_MESSAGES = {
+  idle: "操作がない時間が15分続いたため、鍵をロックし、表示していた回答を消しました。もう一度、パスキーで解除してください。",
+  absolute: "解除から4時間たったため、鍵をロックし、表示していた回答を消しました。もう一度、パスキーで解除してください。",
+  logout: "ログアウト（またはログインのし直し）があったため、鍵をロックし、表示していた回答を消しました。",
+  key_rotated: "鍵を更新したため、鍵をロックしました。もう一度、パスキーで解除してください。",
+};
+
+function showLockNotice() {
+  let reason = null;
+  try {
+    reason = globalThis.sessionStorage?.getItem("watashi-lock-reason");
+    globalThis.sessionStorage?.removeItem("watashi-lock-reason");
+  } catch (_error) { reason = null; }
+  if (!reason) return;
+  // ページ自身の案内（エラーではない表示）で共通のエラー枠が閉じられないよう、本文の先頭に専用の行で出す。
+  const main = runtime.doc.querySelector("#main");
+  if (!main) return;
+  const notice = runtime.doc.createElement("p");
+  notice.id = "lock-notice";
+  notice.className = "status-message is-error";
+  notice.setAttribute("role", "status");
+  notice.textContent = LOCK_MESSAGES[reason]
+    || "鍵の解除が切れたため、ロックし、表示していた回答を消しました。もう一度、パスキーで解除してください。";
+  main.prepend(notice);
+}
+
+// ほかのタブへの知らせ。秘密は載せない（種類と解除状態のIDだけ）。
+let channel = null;
+function signalTabs(message) {
+  if (!runtime) return;
+  try { channel?.postMessage(message); } catch (_error) { /* 知らせられなくても、サーバー側の確認でロックする */ }
+  try {
+    // BroadcastChannel が使えないブラウザ向け。storage イベントは他のタブにだけ届く。
+    globalThis.localStorage?.setItem("watashi-vault-signal", JSON.stringify({ ...message, at: Date.now() }));
+  } catch (_error) { /* 同上 */ }
+}
+
+function receiveSignal(message) {
+  if (!message || typeof message !== "object") return;
+  if (message.type === "logout") {
+    lockVault("logout", { notifyServer: false, broadcast: false });
+  } else if (message.type === "lock" && keySession && (!message.keySessionId || message.keySessionId === keySession.id)) {
+    lockVault("expired", { notifyServer: false, broadcast: false });
+  }
+}
+
+// 次の確認の時刻を決める。ロックの1分前に知らせ、期限が来たらサーバーに確かめる（他のタブで操作していれば続く）。
+function schedule() {
+  if (!runtime || !keySession) return;
+  stopTimer();
+  const now = Date.now();
+  const deadline = Math.min(keySession.idleExpiresAt, keySession.absoluteExpiresAt);
+  const warnAt = deadline - WARN_MS;
+  const at = now < warnAt ? warnAt : deadline;
+  timer = globalThis.setTimeout(onTimer, Math.max(1000, at - now));
+}
+
+function stopTimer() {
+  if (timer !== null) globalThis.clearTimeout(timer);
+  timer = null;
+}
+
+async function onTimer() {
+  timer = null;
+  if (!keySession) return;
+  const now = Date.now();
+  if (now >= keySession.absoluteExpiresAt) { await lockVault("absolute"); return; }
+  try {
+    if (!(await refreshStatus())) return;
+  } catch (_error) {
+    schedule();
+    return;
+  }
+  const left = Math.min(keySession.idleExpiresAt, keySession.absoluteExpiresAt) - Date.now();
+  if (left <= WARN_MS && runtime.doc.visibilityState === "visible") {
+    warned = true;
+    notify(runtime.doc, null, "操作がない状態が続いているため、まもなく鍵をロックし、表示している回答を消します。続けるときは、画面のどこかを押してください。", true);
+  }
+}
+
+// 利用者の操作（クリック、キー入力など）があったことを、間隔をあけてサーバーに知らせる。
+// 自動の通信、タイマー、ページの表示の切り替えでは知らせない（無操作の時間を延ばさない）。
+async function noteActivity(event) {
+  if (!event?.isTrusted || !keySession) return;
+  const now = Date.now();
+  if (now - lastActivitySent < ACTIVITY_MS) return;
+  lastActivitySent = now;
+  const id = keySession.id;
+  try {
+    const status = await api("/api/v1/auth/key-session/activity", { method: "POST", body: { key_session_id: id } });
+    if (!keySession || keySession.id !== id) return;
+    if (!status.active) { await lockVault("expired", { notifyServer: false }); return; }
+    keySession = sessionTimes(status.key_session);
+    if (warned) { warned = false; clearSiteAlert(runtime.doc); }
+    schedule();
+  } catch (_error) { /* 通信の失敗は、次の確認で扱う */ }
+}
+
+function installLifecycle() {
+  const { win, doc } = runtime;
+  for (const type of ["pointerdown", "keydown", "touchstart", "input"]) {
+    doc.addEventListener(type, noteActivity, { capture: true, passive: true });
+  }
+  // バックグラウンドからの復帰、戻る操作でのページの復元のときも、期限を確かめる。
+  doc.addEventListener("visibilitychange", () => {
+    if (doc.visibilityState === "visible" && keySession) refreshStatus().catch(() => {});
+  });
+  win.addEventListener("pageshow", (event) => {
+    if (event.persisted && (keySession || pageHadKeys)) {
+      if (!keySession || Date.now() >= keySession.absoluteExpiresAt) lockVault("expired", { notifyServer: false });
+      else refreshStatus().catch(() => {});
+    }
+  });
+  if (typeof globalThis.BroadcastChannel === "function") {
+    channel = new BroadcastChannel("watashi-vault");
+    channel.onmessage = (event) => receiveSignal(event.data);
+  }
+  win.addEventListener("storage", (event) => {
+    if (event.key !== "watashi-vault-signal" || !event.newValue) return;
+    try { receiveSignal(JSON.parse(event.newValue)); } catch (_error) { /* 壊れた知らせは無視する */ }
+  });
+  if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", showLockNotice, { once: true });
+  else showLockNotice();
+}
+
+if (runtime) installLifecycle();
+
+// 解除に成功したときに、鍵を置き、サーバーの鍵片と端末鍵で二重に暗号化して保存する。
+async function adoptUnlocked(opened, serverKeySession) {
+  wipeVault();
+  vault.storageKey = opened.storageKey;
+  vault.dataKeyId = opened.dataKeyId;
+  vault.userId = opened.userId;
+  vault.receivePublic = opened.receivePublic || null;
+  vault.receivePrivate = opened.receivePrivate || null;
+  vault.receiveKeyId = opened.receiveKeyId || null;
+  pageHadKeys = true;
+  if (!serverKeySession || typeof serverKeySession.secret !== "string") {
+    keySession = null;
+    return;
+  }
+  keySession = sessionTimes(serverKeySession);
+  schedule();
+  const persisted = await persistVault(store, {
+    keySession,
+    serverSecret: b64urlToBytes(serverKeySession.secret),
+    vault,
+  });
+  if (runtime && !persisted) {
+    reportClientEvent({ event: "vault", stage: "persist", outcome: "unavailable" });
+  }
+}
+
+// ページを開いたときに、保存した解除状態から鍵を戻す。パスキーの確認は出さない。戻せたら true。
+export async function restoreUnlock() {
+  if (vault.storageKey instanceof Uint8Array) {
+    try { await assertFresh(); } catch (_error) { return false; }
+    return vault.storageKey instanceof Uint8Array;
+  }
+  if (!store.available) return false;
+  const epoch = vaultEpoch;
+  const restored = await restoreVault(store, (id) => api("/api/v1/auth/key-session/open", {
+    method: "POST", body: { key_session_id: id }, skipLockCheck: true,
+  }));
+  if (!restored || epoch !== vaultEpoch) return false;
+  wipeVault();
+  Object.assign(vault, restored.vault);
+  pageHadKeys = true;
+  keySession = restored.keySession;
+  schedule();
+  return true;
+}
+
+// ---- 操作専用の再認証（重要な操作の直前に、その操作だけのための本人確認） ----
+export async function stepUp(operation, target = "", params = {}) {
+  const options = await api("/api/v1/auth/step-up/options", { method: "POST", body: { operation, target, params } });
+  const started = await ceremony("step_up", "get", options.public_key);
+  return finishCeremony("step_up", started, false, async (credential) => ({ credential: credentialJson(credential) }));
+}
+
+// 重要な操作の送信。サーバーが本人確認を求めたら（403 step_up_required）、その操作・対象・同じ本文のための
+// 本人確認をして、本文に step_up を付けて送り直す。本人確認を取り消したら、送り直さない。
+export async function postWithStepUp(path, body = {}, options = {}) {
+  try {
+    return await api(path, { ...options, method: "POST", body });
+  } catch (error) {
+    if (error.code !== "step_up_required") throw error;
+    const step = await stepUp(error.payload?.operation, error.payload?.target ?? "", body);
+    return api(path, { ...options, method: "POST", body: { ...body, step_up: step } });
+  }
 }
 
 async function protectNewKey({ options, credential, prf }) {
@@ -277,23 +621,28 @@ export async function registerAccount(displayName) {
     return { created, protectedKey };
   });
   if (epoch !== vaultEpoch) throw supersededError();
-  vault.storageKey = protectedKey.storageKey;
-  vault.dataKeyId = created.data_key_id;
-  vault.userId = created.user_id;
-  vault.receivePrivate = protectedKey.receive.privateKey;
-  vault.receivePublic = protectedKey.receive.publicKey;
-  vault.receiveKeyId = created.encryption_key_id;
+  // 前にこのブラウザで使っていた解除状態（別のアカウントのものも）は消し、ほかのタブにも知らせる。
+  await lockVault("logout", { notifyServer: false, removeAll: true, reloadPage: false });
+  await adoptUnlocked({
+    storageKey: protectedKey.storageKey,
+    dataKeyId: created.data_key_id,
+    userId: created.user_id,
+    receivePrivate: protectedKey.receive.privateKey,
+    receivePublic: protectedKey.receive.publicKey,
+    receiveKeyId: created.encryption_key_id,
+  }, created.key_session);
   return created;
 }
 
 export async function addPasskey() {
   const prf = await detectPrf();
   if (!canRegister(prf)) throw new Error(prf.reason);
-  if (!(vault.storageKey instanceof Uint8Array)) {
+  if (!(vault.storageKey instanceof Uint8Array) && !(await restoreUnlock())) {
     throw new Error("先に今のパスキーで鍵を解除してください。新しいパスキーは、今ある保管用鍵を包み直します。");
   }
-  const storageKey = vault.storageKey;
-  const options = await api("/api/v1/auth/passkeys/options", { method: "POST", body: {} });
+  const { storageKey } = await currentKeys();
+  // パスキーの追加には、この操作のための本人確認（今のパスキー）が要る。
+  const options = await postWithStepUp("/api/v1/auth/passkeys/options", {});
   const started = await ceremony("add_passkey", "create", options.public_key);
   const created = await finishCeremony("add_passkey", started, true, async (credential) => {
     const output = prfOutput(credential);
@@ -425,9 +774,13 @@ export async function registerTransferredPasskey(transferToken, storageKey) {
 export async function login() {
   const options = await api("/api/v1/auth/login/options", { method: "POST", body: {} });
   const started = await ceremony("login", "get", options.public_key);
-  return finishCeremony("login", started, false, (credential) => api("/api/v1/auth/login/verify", {
+  const result = await finishCeremony("login", started, false, (credential) => api("/api/v1/auth/login/verify", {
     method: "POST", body: { credential: credentialJson(credential) },
   }));
+  // サーバーは前のログインセッションと鍵片を失効させた。このブラウザの解除状態も消し、ほかのタブにも知らせる
+  // （アカウントの切り替えで、前のアカウントの鍵が引き継がれないように）。
+  await lockVault("logout", { notifyServer: false, removeAll: true, reloadPage: false });
+  return result;
 }
 
 // 鍵の解除。同じページで同時に呼ばれたとき（ボタンの連打、詳細を開く操作と重なったときなど）は、
@@ -436,7 +789,10 @@ let unlockInFlight = null;
 
 export function unlock() {
   if (!unlockInFlight) {
-    unlockInFlight = unlockOnce().finally(() => { unlockInFlight = null; });
+    // 保存した解除状態から戻せるときは、パスキーの確認を出さない。
+    unlockInFlight = restoreUnlock()
+      .then((restored) => (restored ? { ok: true, restored: true } : unlockOnce()))
+      .finally(() => { unlockInFlight = null; });
   }
   return unlockInFlight;
 }
@@ -472,7 +828,7 @@ async function unlockOnce() {
       });
       bundleObject = JSON.parse(new TextDecoder().decode(bundleBytes));
     }
-    await api("/api/v1/auth/unlock/verify", { method: "POST", body: { credential: credentialJson(credential) } });
+    const verified = await api("/api/v1/auth/unlock/verify", { method: "POST", body: { credential: credentialJson(credential) } });
     let receive = null;
     if (bundleObject) {
       receive = {
@@ -484,7 +840,7 @@ async function unlockOnce() {
       const active = keys.keys.find((item) => item.status === "active");
       if (active) receive.keyId = active.id;
     }
-    return { storageKey, dataKeyId: envelope.data_key_id, userId: session.user_id, receive };
+    return { storageKey, dataKeyId: envelope.data_key_id, userId: session.user_id, receive, keySession: verified.key_session };
   });
   // 解除の途中でログアウトしたときは、遅れて終わった解除の結果を鍵として置かない。
   if (epoch !== vaultEpoch) {
@@ -493,27 +849,26 @@ async function unlockOnce() {
     throw supersededError();
   }
   // 途中で失敗したときに半分だけ解除された状態を残さないよう、すべてそろってから一度に置く。
-  wipeVault();
-  vault.storageKey = opened.storageKey;
-  vault.dataKeyId = opened.dataKeyId;
-  vault.userId = opened.userId;
-  if (opened.receive) {
-    vault.receivePublic = opened.receive.publicKey;
-    vault.receivePrivate = opened.receive.privateKey;
-    vault.receiveKeyId = opened.receive.keyId;
-  }
+  await adoptUnlocked({
+    storageKey: opened.storageKey,
+    dataKeyId: opened.dataKeyId,
+    userId: opened.userId,
+    receivePublic: opened.receive?.publicKey,
+    receivePrivate: opened.receive?.privateKey,
+    receiveKeyId: opened.receive?.keyId,
+  }, opened.keySession);
   return { ok: true };
 }
 
 // ログアウト。サーバーのセッションを失効させる前に、まずこのページの鍵を捨てる
 // （通信に失敗しても、鍵がページに残らないようにする。サーバー側の失効とは別の処理として扱う）。
 export async function logout() {
-  wipeVault();
-  return api("/api/v1/auth/logout", { method: "POST", body: {} });
+  await lockVault("logout", { notifyServer: false, removeAll: true, reloadPage: false });
+  return api("/api/v1/auth/logout", { method: "POST", body: {}, skipLockCheck: true });
 }
 
 export async function saveAnswerDocument(items, expectedRevision) {
-  if (!vault.storageKey) throw new Error("先にパスキーで鍵を解除してください。");
+  const k = await currentKeys();
   if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
     const error = new Error("編集を始めた版を指定してください。最新版への自動付け替えはしません。");
     error.code = "revision_required";
@@ -522,18 +877,19 @@ export async function saveAnswerDocument(items, expectedRevision) {
   const document = buildAnswerDocument(items);
   const next = expectedRevision + 1;
   const packed = await encryptDocument({
-    storageKey: vault.storageKey,
-    dataKeyId: vault.dataKeyId,
-    userId: vault.userId,
+    storageKey: k.storageKey,
+    dataKeyId: k.dataKeyId,
+    userId: k.userId,
     revision: next,
     schema: 1,
     plaintext: new TextEncoder().encode(JSON.stringify(document)),
   });
+  stillCurrent(k);
   return api("/api/v1/answers/current", {
     method: "PUT",
     body: {
       expected_revision: expectedRevision,
-      data_key_id: vault.dataKeyId,
+      data_key_id: k.dataKeyId,
       nonce: bytesToB64url(packed.nonce),
       ciphertext: bytesToB64url(packed.ciphertext),
       crypto_version: 1,
@@ -543,18 +899,19 @@ export async function saveAnswerDocument(items, expectedRevision) {
 }
 
 export async function loadAnswerDocument() {
-  if (!vault.storageKey) throw new Error("先にパスキーで鍵を解除してください。");
+  const k = await currentKeys();
   const current = await api("/api/v1/answers/current");
   if (!current.document) return { revision: 0, document: null };
   const opened = await decryptDocument({
-    storageKey: vault.storageKey,
+    storageKey: k.storageKey,
     dataKeyId: current.document.data_key_id,
-    userId: vault.userId,
+    userId: k.userId,
     revision: current.document.revision,
     schema: current.document.schema_version,
     nonce: b64urlToBytes(current.document.nonce),
     ciphertext: b64urlToBytes(current.document.ciphertext),
   });
+  stillCurrent(k);
   return { revision: current.revision, document: JSON.parse(new TextDecoder().decode(opened)) };
 }
 
@@ -574,7 +931,7 @@ async function sharePlaintext(selection, payload) {
 export async function createFamilyShare({
   connectionId, recipientKeyId, recipientUserId, selection, payload = null, expiresAt = null,
 }) {
-  if (!vault.storageKey || !vault.userId) throw new Error("先にパスキーで鍵を解除してください。");
+  const k = await currentKeys();
   const plaintext = await sharePlaintext(selection, payload);
   const shareId = randomUuid();
   const keys = await api(`/api/v1/encryption-keys/${recipientUserId}`);
@@ -587,19 +944,20 @@ export async function createFamilyShare({
   const aad = hpkeAad({
     purpose: "family",
     contextId: shareId,
-    ownerId: vault.userId,
+    ownerId: k.userId,
     recipientId: recipientUserId,
     keyId: recipientKeyId,
     version: 1,
   });
   const sealed = await hpkeSeal(b64urlToBytes(active.public_key), new TextEncoder().encode(JSON.stringify(plaintext)), aad);
   const owner = await encryptOwnerCopy({
-    storageKey: vault.storageKey,
-    dataKeyId: vault.dataKeyId,
+    storageKey: k.storageKey,
+    dataKeyId: k.dataKeyId,
     shareId,
     version: 1,
     plaintext: new TextEncoder().encode(JSON.stringify(plaintext)),
   });
+  stillCurrent(k);
   return api("/api/v1/family/shares", {
     method: "POST",
     body: {
@@ -610,7 +968,7 @@ export async function createFamilyShare({
       confirmed: true,
       version: { hpke_enc: bytesToB64url(sealed.enc), ciphertext: bytesToB64url(sealed.ciphertext) },
       owner_copy: {
-        data_key_id: vault.dataKeyId,
+        data_key_id: k.dataKeyId,
         nonce: bytesToB64url(owner.nonce),
         ciphertext: bytesToB64url(owner.ciphertext),
         crypto_version: 1,
@@ -622,7 +980,7 @@ export async function createFamilyShare({
 export async function updateFamilyShare({
   shareId, expectedVersion, recipientKeyId, recipientUserId, selection, payload = null,
 }) {
-  if (!vault.storageKey || !vault.userId) throw new Error("先にパスキーで鍵を解除してください。");
+  const k = await currentKeys();
   if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
     throw new Error("更新する共有の版が指定されていません。");
   }
@@ -638,19 +996,20 @@ export async function updateFamilyShare({
   const aad = hpkeAad({
     purpose: "family",
     contextId: shareId,
-    ownerId: vault.userId,
+    ownerId: k.userId,
     recipientId: recipientUserId,
     keyId: recipientKeyId,
     version,
   });
   const sealed = await hpkeSeal(b64urlToBytes(active.public_key), new TextEncoder().encode(JSON.stringify(plaintext)), aad);
   const owner = await encryptOwnerCopy({
-    storageKey: vault.storageKey,
-    dataKeyId: vault.dataKeyId,
+    storageKey: k.storageKey,
+    dataKeyId: k.dataKeyId,
     shareId,
     version,
     plaintext: new TextEncoder().encode(JSON.stringify(plaintext)),
   });
+  stillCurrent(k);
   return api(`/api/v1/family/shares/${shareId}/update`, {
     method: "POST",
     body: {
@@ -659,7 +1018,7 @@ export async function updateFamilyShare({
       confirmed: true,
       version: { hpke_enc: bytesToB64url(sealed.enc), ciphertext: bytesToB64url(sealed.ciphertext) },
       owner_copy: {
-        data_key_id: vault.dataKeyId,
+        data_key_id: k.dataKeyId,
         nonce: bytesToB64url(owner.nonce),
         ciphertext: bytesToB64url(owner.ciphertext),
         crypto_version: 1,
@@ -669,37 +1028,40 @@ export async function updateFamilyShare({
 }
 
 export async function openReceivedShare(share) {
-  if (!vault.receivePrivate) throw new Error("先にパスキーで鍵を解除してください。");
-  if (share.recipient_key_id !== vault.receiveKeyId) {
+  const k = await currentKeys();
+  if (!k.receivePrivate) throw new Error("先にパスキーで鍵を解除してください。");
+  if (share.recipient_key_id !== k.receiveKeyId) {
     throw new Error("この共有は別の受信用鍵で包まれています。鍵の変更を確認してください。");
   }
   const aad = hpkeAad({
     purpose: "family",
     contextId: share.id,
     ownerId: share.owner_user_id,
-    recipientId: vault.userId,
+    recipientId: k.userId,
     keyId: share.recipient_key_id,
     version: share.current_version,
   });
   const opened = await hpkeOpen(
-    vault.receivePrivate,
+    k.receivePrivate,
     b64urlToBytes(share.current.hpke_enc),
     b64urlToBytes(share.current.ciphertext),
     aad,
   );
+  stillCurrent(k);
   return JSON.parse(new TextDecoder().decode(opened));
 }
 
 export async function openOwnerCopy(share) {
-  if (!vault.storageKey) throw new Error("先にパスキーで鍵を解除してください。");
+  const k = await currentKeys();
   const opened = await decryptOwnerCopy({
-    storageKey: vault.storageKey,
+    storageKey: k.storageKey,
     dataKeyId: share.owner_copy.data_key_id,
     shareId: share.id,
     version: share.owner_copy.version,
     nonce: b64urlToBytes(share.owner_copy.nonce),
     ciphertext: b64urlToBytes(share.owner_copy.ciphertext),
   });
+  stillCurrent(k);
   return JSON.parse(new TextDecoder().decode(opened));
 }
 
@@ -710,7 +1072,7 @@ async function selectedPayload(selection) {
 }
 
 export async function createQrShare({ mode, expiresAt = null, selection, payload: confirmedPayload = null }) {
-  if (!vault.storageKey || !vault.userId) throw new Error("先にパスキーで鍵を解除してください。");
+  const k = await currentKeys();
   const pair = await generateHpkeKeyPair();
   const shareId = randomShareId();
   const startToken = randomBytes(32);
@@ -719,16 +1081,17 @@ export async function createQrShare({ mode, expiresAt = null, selection, payload
   const aad = hpkeAad({
     purpose: "qr",
     contextId: shareId,
-    ownerId: vault.userId,
+    ownerId: k.userId,
     recipientId: "qr",
     keyId: bytesToB64url(pair.publicKey),
     version: 1,
   });
   const sealed = await hpkeSeal(pair.publicKey, new TextEncoder().encode(JSON.stringify(payload)), aad);
   const ownerSecret = await encryptQrOwnerSecret({
-    storageKey: vault.storageKey, dataKeyId: vault.dataKeyId, shareId,
+    storageKey: k.storageKey, dataKeyId: k.dataKeyId, shareId,
     plaintext: new TextEncoder().encode(JSON.stringify({ v: 1, privateKey: bytesToB64url(pair.privateKey) })),
   });
+  stillCurrent(k);
   const created = await api("/api/v1/qr-shares", {
     method: "POST",
     body: {
@@ -739,7 +1102,7 @@ export async function createQrShare({ mode, expiresAt = null, selection, payload
       start_token_hash: bytesToB64url(tokenHash),
       version: { hpke_enc: bytesToB64url(sealed.enc), ciphertext: bytesToB64url(sealed.ciphertext) },
       owner_secret: {
-        data_key_id: vault.dataKeyId,
+        data_key_id: k.dataKeyId,
         nonce: bytesToB64url(ownerSecret.nonce), ciphertext: bytesToB64url(ownerSecret.ciphertext),
       },
     },
@@ -753,7 +1116,8 @@ export async function createQrShare({ mode, expiresAt = null, selection, payload
 }
 
 export async function openOwnedQrShare(share) {
-  if (!vault.storageKey || share.owner_user_id !== vault.userId) {
+  const k = await currentKeys();
+  if (share.owner_user_id !== k.userId) {
     throw new Error("先に回答の暗号化を解除してください。");
   }
   if (!share.owner_secret) {
@@ -763,7 +1127,7 @@ export async function openOwnedQrShare(share) {
   }
   const secret = share.owner_secret;
   const opened = await decryptQrOwnerSecret({
-    storageKey: vault.storageKey, dataKeyId: secret.data_key_id, shareId: share.id,
+    storageKey: k.storageKey, dataKeyId: secret.data_key_id, shareId: share.id,
     nonce: b64urlToBytes(secret.nonce), ciphertext: b64urlToBytes(secret.ciphertext),
   });
   const bundle = JSON.parse(new TextDecoder().decode(opened));
@@ -772,11 +1136,12 @@ export async function openOwnedQrShare(share) {
     recipientId: "qr", keyId: share.public_key, version: share.current_version });
   const plaintext = await hpkeOpen(b64urlToBytes(bundle.privateKey), b64urlToBytes(share.version.hpke_enc),
     b64urlToBytes(share.version.ciphertext), aad);
+  stillCurrent(k);
   return JSON.parse(new TextDecoder().decode(plaintext));
 }
 
 export async function updateQrShare({ shareId, expectedVersion, publicKey, selection }) {
-  if (!vault.storageKey || !vault.userId) throw new Error("先にパスキーで鍵を解除してください。");
+  const k = await currentKeys();
   if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
     throw new Error("更新するQRの版が指定されていません。");
   }
@@ -785,12 +1150,13 @@ export async function updateQrShare({ shareId, expectedVersion, publicKey, selec
   const aad = hpkeAad({
     purpose: "qr",
     contextId: shareId,
-    ownerId: vault.userId,
+    ownerId: k.userId,
     recipientId: "qr",
     keyId: publicKey,
     version,
   });
   const sealed = await hpkeSeal(b64urlToBytes(publicKey), new TextEncoder().encode(JSON.stringify(payload)), aad);
+  stillCurrent(k);
   return api(`/api/v1/qr-shares/${shareId}/update`, {
     method: "POST",
     body: {

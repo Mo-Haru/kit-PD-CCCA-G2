@@ -1,5 +1,10 @@
 import { notify } from "./site-alert.mjs";
-import { api, unlock } from "./client.mjs";
+import { api, postWithStepUp } from "./client.mjs";
+
+// 承認の送信。サーバーが最終承認の本人確認を求めたら、この確認リンクのための本人確認をして送り直す。
+function confirmCall(path, options = {}) {
+  return options.method === "POST" ? postWithStepUp(path, options.body || {}) : api(path, options);
+}
 
 const MESSAGES = {
   not_found: "この確認リンクでは登録できません。招待したアカウントでログインしているか、最新の確認リンクかを確認してください。",
@@ -8,7 +13,9 @@ const MESSAGES = {
   already_connected: "すでに家族として登録されています。",
 };
 
-export async function bindFamilyConfirm(root, { call = api, reauth = unlock, address = location, navigation = history } = {}) {
+export async function bindFamilyConfirm(root, {
+  call = confirmCall, reauth = async () => {}, address = location, navigation = history,
+} = {}) {
   if (!root.querySelector("#family-confirm")) return;
   const node = id => root.querySelector(`#${id}`);
   const readToken = () => new URLSearchParams(address.hash.slice(1)).get("token");

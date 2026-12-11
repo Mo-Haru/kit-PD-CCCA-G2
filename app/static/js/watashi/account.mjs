@@ -1,4 +1,4 @@
-import { addPasskey, api, getUnlockState, logout, unlock } from "./client.mjs";
+import { addPasskey, api, getUnlockState, logout, postWithStepUp, restoreUnlock, unlock } from "./client.mjs";
 import { notify } from "./site-alert.mjs";
 
 const status = document.querySelector("#status");
@@ -50,10 +50,12 @@ async function refresh() {
   authenticated = session.authenticated;
   sessionKnown = true;
   document.querySelector("#account-actions").hidden = !authenticated;
+  // 別の画面で解除していれば、パスキーの確認なしで鍵を戻す（表示を正しくするため）。
+  if (authenticated && !getUnlockState().unlocked) await restoreUnlock();
   const unlocked = getUnlockState().unlocked;
   const sessionLabel = document.querySelector("#session");
   sessionLabel.textContent = authenticated
-    ? `${session.display_name} としてログイン中です。鍵の解除: ${unlocked ? "済み" : "未"}。再認証: ${session.reauthenticated ? "有効" : "必要"}。`
+    ? `${session.display_name} としてログイン中です。鍵の解除: ${unlocked ? "済み" : "未"}。パスキーの追加・無効化では、そのたびに本人確認をします。`
     : "ログインが必要です。ログイン画面へ移動します。";
   syncControls();
   if (!authenticated) {
@@ -83,7 +85,8 @@ async function refresh() {
           body.confirm_last = true;
         }
         try {
-          await api(`/api/v1/auth/passkeys/${passkey.id}/disable`, { method: "POST", body });
+          // 確認済みのパスキーの無効化には、この操作のための本人確認が要る。
+          await postWithStepUp(`/api/v1/auth/passkeys/${passkey.id}/disable`, body);
           show("パスキーを無効化しました。");
           await refresh();
         } catch (error) {

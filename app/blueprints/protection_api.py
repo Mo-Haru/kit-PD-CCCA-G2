@@ -7,6 +7,7 @@ from app.services import (
     auth_service,
     diagnostics_service,
     family_service,
+    key_session_service,
     qr_service,
     transfer_service,
 )
@@ -59,6 +60,33 @@ def unlock_verify():
     return finish(auth_service.finish_unlock(json_body()))
 
 
+# 鍵の解除状態（方式B′）。鍵片は no-store の応答で返る（/api/ のため）。
+@bp.post("/api/v1/auth/key-session/open")
+def key_session_open():
+    return _ok(key_session_service.open_secret(json_body()))
+
+
+@bp.post("/api/v1/auth/key-session/status")
+def key_session_status():
+    return _ok(key_session_service.status(json_body()))
+
+
+@bp.post("/api/v1/auth/key-session/activity")
+def key_session_activity():
+    return _ok(key_session_service.record_activity(json_body()))
+
+
+@bp.post("/api/v1/auth/key-session/lock")
+def key_session_lock():
+    return _ok(key_session_service.lock(json_body()))
+
+
+# 操作専用の再認証。応答（パスキーの認証結果）は、操作の本文の step_up に入れて送る。
+@bp.post("/api/v1/auth/step-up/options")
+def step_up_options():
+    return finish(auth_service.begin_step_up(json_body()))
+
+
 @bp.get("/api/v1/auth/passkeys")
 def passkeys():
     return _ok(auth_service.list_passkeys())
@@ -66,7 +94,7 @@ def passkeys():
 
 @bp.post("/api/v1/auth/passkeys/options")
 def add_passkey_options():
-    return finish(auth_service.begin_add_passkey())
+    return finish(auth_service.begin_add_passkey(json_body()))
 
 
 @bp.post("/api/v1/auth/passkeys/verify")
@@ -268,7 +296,7 @@ def qr_end():
 
 @bp.post("/api/v1/transfer/start")
 def transfer_start():
-    return _ok(transfer_service.start_migration())
+    return _ok(transfer_service.start_migration(json_body()))
 
 
 @bp.post("/api/v1/transfer/bind")

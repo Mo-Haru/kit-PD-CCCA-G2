@@ -1,5 +1,5 @@
 import { notify } from "./site-alert.mjs";
-import { api, createQrShare, getUnlockState, loadAnswerDocument, unlock } from "./client.mjs";
+import { api, createQrShare, getUnlockState, loadAnswerDocument, restoreUnlock, unlock } from "./client.mjs";
 import { entriesFromPayload, fillAnswerList, plaintextForSelection, presentAnswer } from "./crypto.mjs";
 import { renderQrCanvas } from "./qrShareView.mjs";
 import { MAX_DAYS, expiryBounds, longExpiryDefault, modeLabel, qrConfirmationKey, shareSteps } from "./sharing-flow.mjs";
@@ -9,7 +9,7 @@ const scopeLabel = { all: "全体", chapters: "章", questions: "質問" };
 // 共有リンク（QR）を作る画面。ロック解除 → 共有内容の選択 → リンクの種類と期限 → 再確認 → 共有確定、の順に進む。
 // 家族に共有する画面（family-share.mjs）と同じ手順・同じ操作にそろえている。
 export function bindSharingNew(root, client = {
-  api, createQrShare, getUnlockState, loadAnswerDocument, unlock, renderQr: renderQrCanvas,
+  api, createQrShare, getUnlockState, loadAnswerDocument, restoreUnlock, unlock, renderQr: renderQrCanvas,
 }) {
   if (!root.querySelector("#sharing-new-page")) return Promise.resolve();
   const node = id => root.querySelector(`#${id}`);
@@ -375,8 +375,9 @@ export function bindSharingNew(root, client = {
     renderCatalog();
     if (!session.authenticated) return;
     encrypted = await client.api("/api/v1/answers/current");
-    // 開いたらすぐ、パスキーの確認（解除）を始める。取り消したときは、ボタンで続ける。
-    if (!unlocked()) await unlockAnswers();
+    // 別の画面で解除していれば、パスキーの確認なしで鍵を戻して先へ進む。
+    // 解除していなければ、開いた直後にはパスキーの確認を始めない（「回答の暗号化を解除」を押したときに始める）。
+    if (!unlocked() && await client.restoreUnlock?.()) await unlockAnswers();
   });
 }
 

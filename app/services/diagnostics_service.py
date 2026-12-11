@@ -10,16 +10,17 @@ from __future__ import annotations
 from app.extensions import db
 from app.services.support import ApiError, audit, enforce_rate, expect_fields, load_login
 
-EVENTS = {"webauthn", "uncaught_error", "unhandled_rejection"}
+EVENTS = {"webauthn", "uncaught_error", "unhandled_rejection", "vault"}
 STAGES = {
-    "register", "login", "unlock", "add_passkey", "prove_passkey", "transfer_passkey", "page",
+    "register", "login", "unlock", "add_passkey", "prove_passkey", "transfer_passkey", "page", "step_up",
+    "persist", "restore",
 }
 # WebAuthn と Web Crypto が返す DOMException の名前、アプリの処理段階で決めた固定の値。
 OUTCOMES = {
     "success",
     "NotAllowedError", "AbortError", "InvalidStateError", "SecurityError", "NotSupportedError",
     "ConstraintError", "UnknownError", "OperationError", "TypeError", "DataError", "NetworkError",
-    "prf_missing", "unwrap_failed", "busy", "superseded", "api_error", "error",
+    "prf_missing", "unwrap_failed", "busy", "superseded", "api_error", "error", "unavailable",
 }
 PAGES = {
     "home", "answers", "answers_demo", "note", "sharing", "sharing_new", "family", "family_share",

@@ -82,7 +82,8 @@ export function bindNotePage(root, api = client) {
       show("ログインすると、回答の進み具合を確認できます。");
       return;
     }
-    if (api.getUnlockState().unlocked) {
+    // 別の画面で解除していれば（15分の無操作・4時間の期限の内）、パスキーの確認なしで鍵を戻して表示する。
+    if (api.getUnlockState().unlocked || await api.restoreUnlock?.()) {
       await load();
       return;
     }

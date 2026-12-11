@@ -60,6 +60,8 @@ def enable_sqlite_foreign_keys(connection, connection_record):
         cursor = connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA busy_timeout=5000")
+        # 削除・上書きした内容（失効させた鍵片など）を、DBファイルの空き領域に残さず0で上書きする。
+        cursor.execute("PRAGMA secure_delete=ON")
         cursor.close()
 
 

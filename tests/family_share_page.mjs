@@ -42,12 +42,15 @@ function setup({ updateId = null, authenticated = true, unlockFails = false } = 
     createElement(tag) { const node = new Element(); node.tagName = tag.toUpperCase(); node.ownerDocument = root; return node; },
     createTextNode(text) { const node = new Element(); node.textContent = text; return node; },
   };
-  const state = { unlocked: false, unlockCalls: 0, allowUnlock: false, keyId: "key-A", reauth: false, created: [], updated: [], shares: [{
+  // restorable: 別の画面で解除済みで、保存した解除状態から鍵を戻せる（パスキーの確認なし）。
+  const state = { unlocked: false, unlockCalls: 0, allowUnlock: false, restorable: !unlockFails, restoreCalls: 0,
+    keyId: "key-A", reauth: false, created: [], updated: [], shares: [{
     id: "share-1", status: "active", connection_id: "conn-1", recipient_user_id: "user-2",
     recipient_display_name: "家族A", current_version: 3, expires_at: null,
   }] };
   const client = {
     getUnlockState: () => ({ unlocked: state.unlocked }),
+    async restoreUnlock() { state.restoreCalls += 1; return state.restorable; },
     async unlock() {
       state.unlockCalls += 1;
       if (unlockFails && !state.allowUnlock) throw Object.assign(new Error("cancel"), { name: "NotAllowedError" });
@@ -91,7 +94,8 @@ const click = (nodes, id) => nodes[id].fire("click");
 {
   const { nodes, scopes, state, bind } = setup();
   await bind();
-  // 開いたらすぐ解除を始め、解除できたら共有範囲の選択へ進む。
+  // 別の画面で解除していれば、開いたときに鍵を戻し（パスキーの確認なし）、共有範囲の選択へ進む。
+  assert.equal(state.restoreCalls, 1);
   assert.equal(state.unlockCalls, 1);
   assert.deepEqual(visibleSteps(nodes), ["select"]);
   assert.deepEqual(labels(nodes), ["1. ロック解除", "2. 共有内容の選択", "3. 家族と期限", "4. 再確認"]);
@@ -220,15 +224,17 @@ const click = (nodes, id) => nodes[id].fire("click");
   assert.equal(nodes["all-answers"].hidden, false);
 }
 
-// --- 自動の解除を取り消したとき：ボタンで続けられる ---
+// --- 解除していないとき：開いただけではパスキーの確認を始めない。ボタンで解除し、取り消してもやり直せる ---
 {
   const { nodes, state, bind } = setup({ unlockFails: true });
   await bind();
-  assert.equal(state.unlockCalls, 1);
+  assert.equal(state.unlockCalls, 0, "開いた直後に、パスキーの確認を自動で始めない");
   assert.deepEqual(visibleSteps(nodes), ["unlock"]);
-  assert.ok(nodes["site-alert-text"].textContent.includes("もう一度"));
   assert.equal(nodes["unlock-here"].disabled, false);
   assert.equal(nodes["step-next"].disabled, true);
+  await click(nodes, "unlock-here");
+  assert.equal(state.unlockCalls, 1);
+  assert.ok(nodes["site-alert-text"].textContent.includes("もう一度"));
   state.allowUnlock = true;
   await click(nodes, "unlock-here");
   assert.equal(state.unlockCalls, 2);

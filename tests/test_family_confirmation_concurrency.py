@@ -7,7 +7,7 @@ import pytest
 from app.extensions import db
 from app.models import FamilyConnection, FamilyInvitation
 from config import TestingConfig
-from tests.test_protection import post, register
+from tests.test_protection import post, register, with_step_up
 
 ROUNDS = 6
 
@@ -73,9 +73,12 @@ def test_parallel_wrong_codes_count_every_attempt(tmp_path):
     _recipient, invitation_id, confirmation = requested(app, owner, "申請する人")
     wrong = "AAAA-AAAA" if confirmation["code"] != "AAAA-AAAA" else "BBBB-BBBB"
     clients = [session_client(app, owner) for _ in range(8)]
+    # 最終承認の本人確認は、それぞれの要求のために先に用意しておく（要求は同時に送る）。
+    bodies = [with_step_up(client, "confirm_family", invitation_id, {"code": wrong}, passkey=owner.soft_passkey)
+              for client in clients]
     results = run_together(*[
-        (lambda client=client: post(client, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": wrong}))
-        for client in clients
+        (lambda client=client, body=body: post(client, f"/api/v1/family/invitations/{invitation_id}/confirm", body))
+        for client, body in zip(clients, bodies)
     ])
     errors = [error for _status, error in results]
     # 数えられる誤りは5回まで。5回目で申請が無効になり、それ以降の要求は無効になったことだけを返す。
@@ -87,7 +90,8 @@ def test_parallel_wrong_codes_count_every_attempt(tmp_path):
         actions = [entry.action for entry in db.session.query(AuditLog).all()]
     assert actions.count("invitation_confirmation_mismatch") == 4
     assert actions.count("invitation_confirmation_locked") == 1
-    late = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": confirmation["code"]})
+    late = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm",
+                with_step_up(owner, "confirm_family", invitation_id, {"code": confirmation["code"]}))
     assert late.status_code == 409
 
 
@@ -100,11 +104,13 @@ def test_confirm_racing_reissue_never_uses_a_replaced_code(tmp_path, by):
         recipient, invitation_id, confirmation = requested(app, owner, f"申請する人{round_number}")
         confirmer, reissuer = session_client(app, owner), session_client(app, recipient)
         if by == "code":
-            confirm = lambda: post(confirmer, f"/api/v1/family/invitations/{invitation_id}/confirm",  # noqa: E731
-                                   {"code": confirmation["code"]})
+            body = with_step_up(confirmer, "confirm_family", invitation_id, {"code": confirmation["code"]},
+                                passkey=owner.soft_passkey)
+            confirm = lambda: post(confirmer, f"/api/v1/family/invitations/{invitation_id}/confirm", body)  # noqa: E731
         else:
-            confirm = lambda: post(confirmer, "/api/v1/family/invitations/confirm-link",  # noqa: E731
-                                   {"token": confirmation["token"]})
+            body = with_step_up(confirmer, "confirm_family", "link", {"token": confirmation["token"]},
+                                passkey=owner.soft_passkey)
+            confirm = lambda: post(confirmer, "/api/v1/family/invitations/confirm-link", body)  # noqa: E731
         reissue = lambda: post(reissuer, f"/api/v1/family/invitations/{invitation_id}/confirmation")  # noqa: E731
         (confirm_status, _), (reissue_status, _) = run_together(confirm, reissue)
         status, _failures, connections = state(app, invitation_id)
@@ -125,8 +131,9 @@ def test_confirm_racing_cancel_leaves_one_consistent_outcome(tmp_path, closer):
         recipient, invitation_id, confirmation = requested(app, owner, f"申請する人{round_number}")
         confirmer = session_client(app, owner)
         closing = session_client(app, recipient if closer == "recipient" else owner)
-        confirm = lambda: post(confirmer, f"/api/v1/family/invitations/{invitation_id}/confirm",  # noqa: E731
-                               {"code": confirmation["code"]})
+        body = with_step_up(confirmer, "confirm_family", invitation_id, {"code": confirmation["code"]},
+                            passkey=owner.soft_passkey)
+        confirm = lambda: post(confirmer, f"/api/v1/family/invitations/{invitation_id}/confirm", body)  # noqa: E731
         close = lambda: post(closing, f"/api/v1/family/invitations/{invitation_id}/reject")  # noqa: E731
         (confirm_status, _), (close_status, _) = run_together(confirm, close)
         status, _failures, connections = state(app, invitation_id)

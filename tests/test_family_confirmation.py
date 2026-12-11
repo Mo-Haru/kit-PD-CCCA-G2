@@ -7,7 +7,19 @@ from sqlalchemy import inspect, text
 from app.extensions import db
 from app.models import AuditLog, FamilyConnection, FamilyInvitation
 from app.schema_upgrade import _add_invitation_confirmation, apply_schema_upgrades
-from tests.test_protection import post, register
+from tests.test_protection import post, register, with_step_up
+
+
+def confirm(client, invitation_id, body):
+    """確認コードでの承認。最終承認には、この招待・このコードのための本人確認を付ける。"""
+    return post(client, f"/api/v1/family/invitations/{invitation_id}/confirm",
+                with_step_up(client, "confirm_family", invitation_id, body))
+
+
+def confirm_link(client, body):
+    """確認リンクでの承認。最終承認には、このリンクのための本人確認を付ける。"""
+    return post(client, "/api/v1/family/invitations/confirm-link",
+                with_step_up(client, "confirm_family", "link", body))
 
 
 def setup(app):
@@ -47,14 +59,14 @@ def test_request_returns_confirmation_only_to_the_requester(app):
 def test_sender_cannot_confirm_without_the_code(app):
     owner, _recipient, _outsider, invitation_id, confirmation = setup(app)
     for body in ({}, {"code": ""}):
-        assert post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", body).status_code == 400
+        assert confirm(owner, invitation_id, body).status_code == 400
     assert connections(app) == 0
     # 大文字小文字・区切りの有無は問わない。
     code = confirmation["code"].replace("-", " ").lower()
-    confirmed = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": code})
+    confirmed = confirm(owner, invitation_id, {"code": code})
     assert confirmed.status_code == 200, confirmed.get_json()
     assert connections(app) == 1
-    again = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": confirmation["code"]})
+    again = confirm(owner, invitation_id, {"code": confirmation["code"]})
     assert again.status_code == 400
 
 
@@ -62,19 +74,19 @@ def test_wrong_codes_lock_the_request(app):
     owner, recipient, _outsider, invitation_id, confirmation = setup(app)
     wrong = "AAAA-AAAA" if confirmation["code"] != "AAAA-AAAA" else "BBBB-BBBB"
     for remaining in (4, 3, 2, 1):
-        failed = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": wrong})
+        failed = confirm(owner, invitation_id, {"code": wrong})
         assert failed.status_code == 400
         assert failed.get_json()["error"] == "confirmation_mismatch"
         assert f"あと{remaining}回" in failed.get_json()["message"]
         assert failed.get_json()["remaining"] == remaining
-    locked = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": wrong})
+    locked = confirm(owner, invitation_id, {"code": wrong})
     assert locked.status_code == 409
     assert locked.get_json()["error"] == "confirmation_locked"
     # 無効にした後は、正しいコードでも承認できない。
-    late = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": confirmation["code"]})
+    late = confirm(owner, invitation_id, {"code": confirmation["code"]})
     assert late.status_code == 409
     assert late.get_json()["error"] == "confirmation_locked"
-    assert post(owner, "/api/v1/family/invitations/confirm-link", {"token": confirmation["token"]}).status_code in {400, 404}
+    assert confirm_link(owner, {"token": confirmation["token"]}).status_code in {400, 404}
     assert post(recipient, f"/api/v1/family/invitations/{invitation_id}/confirmation").status_code == 400
     assert connections(app) == 0
     with app.app_context():
@@ -89,13 +101,13 @@ def test_wrong_codes_lock_the_request(app):
 def test_confirmation_link_works_only_for_the_sender(app):
     owner, recipient, outsider, _invitation_id, confirmation = setup(app)
     for client in (recipient, outsider):
-        denied = post(client, "/api/v1/family/invitations/confirm-link", {"token": confirmation["token"]})
+        denied = confirm_link(client, {"token": confirmation["token"]})
         assert denied.status_code == 404
-    assert post(owner, "/api/v1/family/invitations/confirm-link", {"token": "x" * 43}).status_code == 404
-    confirmed = post(owner, "/api/v1/family/invitations/confirm-link", {"token": confirmation["token"]})
+    assert confirm_link(owner, {"token": "x" * 43}).status_code == 404
+    confirmed = confirm_link(owner, {"token": confirmation["token"]})
     assert confirmed.status_code == 200, confirmed.get_json()
     assert connections(app) == 1
-    assert post(owner, "/api/v1/family/invitations/confirm-link", {"token": confirmation["token"]}).status_code == 404
+    assert confirm_link(owner, {"token": confirmation["token"]}).status_code == 404
 
 
 def test_reissue_replaces_the_previous_code_and_link(app):
@@ -106,11 +118,11 @@ def test_reissue_replaces_the_previous_code_and_link(app):
     assert reissued.status_code == 200, reissued.get_json()
     second = reissued.get_json()["confirmation"]
     assert second["token"] != first["token"]
-    assert post(owner, "/api/v1/family/invitations/confirm-link", {"token": first["token"]}).status_code == 404
+    assert confirm_link(owner, {"token": first["token"]}).status_code == 404
     if first["code"] != second["code"]:
-        stale = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": first["code"]})
+        stale = confirm(owner, invitation_id, {"code": first["code"]})
         assert stale.get_json()["error"] == "confirmation_mismatch"
-    confirmed = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": second["code"]})
+    confirmed = confirm(owner, invitation_id, {"code": second["code"]})
     assert confirmed.status_code == 200, confirmed.get_json()
 
 
@@ -121,11 +133,11 @@ def test_requests_from_before_the_upgrade_need_a_reissued_code(app):
         row.confirm_code_hash = None
         row.confirm_token_hash = None
         db.session.commit()
-    required = post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": "ABCD-EFGH"})
+    required = confirm(owner, invitation_id, {"code": "ABCD-EFGH"})
     assert required.status_code == 409
     assert required.get_json()["error"] == "confirmation_required"
     code = post(recipient, f"/api/v1/family/invitations/{invitation_id}/confirmation").get_json()["confirmation"]["code"]
-    assert post(owner, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": code}).status_code == 200
+    assert confirm(owner, invitation_id, {"code": code}).status_code == 200
 
 
 def test_upgrade_adds_confirmation_columns_without_touching_invitations(app):
