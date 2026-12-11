@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 from datetime import datetime
+from uuid import UUID
 from unittest.mock import patch
 
 import pytest
@@ -15,13 +16,14 @@ USER = "U" + "1" * 32
 
 
 @pytest.fixture
-def app(app):
+def app(app, tmp_path):
     app.config.update(
         LINE_CHANNEL_ACCESS_TOKEN="test-token",
         LINE_CHANNEL_SECRET="test-secret",
         LINE_TARGET_USER_ID=USER,
         LINE_DAILY_TIME="18:00",
         APP_BASE_URL="https://example.test",
+        LINE_TRACKING_DB=tmp_path / "tracking.sqlite3",
     )
     return app
 
@@ -46,6 +48,7 @@ def post(client, item=None, raw=None, signature=None):
 
 @patch.object(line.MessagingApi, "push_message_with_http_info")
 def test_push_recipient_buttons_and_answer_link(send, app):
+    send.return_value.status_code = 200
     with app.app_context():
         line.send_question()
     req = send.call_args.args[0].to_dict()
@@ -53,8 +56,13 @@ def test_push_recipient_buttons_and_answer_link(send, app):
     message = req["messages"][0]
     assert "https://example.test/answers" in message["text"]
     buttons = message["quickReply"]["items"]
-    assert buttons[0]["action"] == {"type": "uri", "label": "アプリで回答する", "uri": "https://example.test/answers"}
-    assert [b["action"]["data"] for b in buttons[1:]] == ["answer:q1:hobby", "answer:q1:family", "answer:q1:undecided"]
+    notice = send.call_args.kwargs["x_line_retry_key"]
+    assert UUID(notice).version == 4
+    uri = f"https://example.test/answers?notice={notice}"
+    assert uri in message["text"]
+    assert buttons[0]["action"] == {"type": "uri", "label": "アプリで回答する", "uri": uri}
+    assert buttons[1]["action"]["data"] == f"receipt:{notice}"
+    assert [b["action"]["data"] for b in buttons[2:]] == ["answer:q1:hobby", "answer:q1:family", "answer:q1:undecided"]
     assert all(b["action"]["type"] == "postback" for b in buttons[1:])
 
 
@@ -137,6 +145,7 @@ def test_notification_time_in_japan(app):
 
 @patch.object(line.MessagingApi, "push_message_with_http_info")
 def test_scheduled_job_sends_inside_the_app(send, app):
+    send.return_value.status_code = 200
     job = line.build_scheduler(app, BackgroundScheduler).get_job("daily_question")
     job.func()
     assert send.call_args.args[0].to == USER

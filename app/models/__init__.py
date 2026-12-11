@@ -59,7 +59,7 @@ from app.models.question import (
     QuestionOption,
 )
 from app.models.audit import AuditLog
-from app.models.notification import ExternalAccount, NotificationDelivery, NotificationSetting
+from app.models.notification import ExternalAccount, NotificationDelivery, NotificationSetting, PendingLineAnswer
 from app.models.protection import (
     DeviceMigration,
     FamilyConnection,
@@ -84,7 +84,7 @@ __all__ = [
     "AuthSession", "UserDataKey", "UserKeyEnvelope", "PrivateAnswerDocument",
     "SharedSnapshot", "QuestionCategory", "Question", "QuestionOption",
     "GlossaryTerm", "QuestionGlossaryTerm", "AuditLog", "RecoveryKeyEnvelope",
-    "ExternalAccount", "NotificationSetting", "NotificationDelivery", "ShareRecipient",
+    "ExternalAccount", "NotificationSetting", "NotificationDelivery", "PendingLineAnswer", "ShareRecipient",
     "SchemaMigration", "UserEncryptionKey", "UserKeyBundle", "SessionReauth",
     "RateLimitBucket", "ShareQuotaLock", "VerifiedContact", "FamilyInvitation", "FamilyConnection",
     "FamilyShare", "FamilyShareVersion", "FamilyShareOwnerCopy", "QrShare",

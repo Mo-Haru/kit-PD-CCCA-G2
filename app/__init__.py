@@ -76,12 +76,14 @@ def register_blueprints(app):
 def register_commands(app):
     from app.demo_answers import seed_answer_demo_command, seed_questions_command
     from app.services.line import line_schedule_command, line_send_command
+    from app.services.tracking import line_stats_command
 
     app.cli.add_command(init_db_command)
     app.cli.add_command(seed_answer_demo_command)
     app.cli.add_command(seed_questions_command)
     app.cli.add_command(line_send_command)
     app.cli.add_command(line_schedule_command)
+    app.cli.add_command(line_stats_command)
 
 
 def register_error_handlers(app):

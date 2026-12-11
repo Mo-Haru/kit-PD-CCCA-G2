@@ -65,7 +65,7 @@ function fixtureForm(fixture) {
   return { querySelectorAll: selector => selector === "[data-demo-question]" ? questions : questions.flatMap(q => q.querySelectorAll()) };
 }
 try {
-  const { fixture } = await rpc("fixture");
+  const { fixture, lineTicket } = await rpc("fixture");
   for (const name of ["A", "B", "C", "viewer", "other-viewer"]) {
     actor = name;
     clients[name] = await import(`../app/static/js/watashi/client.mjs?persist-test=${name}`);
@@ -90,7 +90,7 @@ try {
   assert.equal(Object.keys(edited).length, 6);
   const store = createDemoAnswerStore(a, ids);
   assert.equal((await store.load()).revision, 1);
-  assert.equal((await store.save(edited)).revision, 2);
+  assert.equal((await store.save(edited, lineTicket)).revision, 2);
   const restored = await store.load();
   assert.deepEqual(restored.items, { ...existing, ...edited });
   const restoredForm = fixtureForm(fixture);

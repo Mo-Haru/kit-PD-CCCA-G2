@@ -42,7 +42,7 @@ export function createDemoAnswerStore(client, questionIds) {
         return { revision, items: structuredClone(base) };
       } finally { busy = false; }
     },
-    async save(edited) {
+    async save(edited, lineTicket) {
       if (busy) throw new Error("処理が終わるまでお待ちください。");
       if (revision === null) throw new Error("先に保存済みの回答を読み込んでください。");
       busy = true;
@@ -53,7 +53,7 @@ export function createDemoAnswerStore(client, questionIds) {
           throw new Error("アカウントが切り替わりました。入力は保存せず、ページを開き直してください。");
         }
         const items = mergeDemoAnswers(base, edited, questionIds);
-        const saved = await client.saveAnswerDocument(items, revision);
+        const saved = await client.saveAnswerDocument(items, revision, lineTicket);
         revision = saved.revision;
         base = items;
         return saved;

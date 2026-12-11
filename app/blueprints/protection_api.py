@@ -1,6 +1,6 @@
 """パスキー、回答の暗号文、家族共有、QR閲覧、端末移行のAPI。"""
 
-from flask import Blueprint
+from flask import Blueprint, request
 
 from app.services import answer_service, auth_service, family_service, qr_service, transfer_service
 from app.services.support import finish, json_body
@@ -114,7 +114,7 @@ def answer_current():
 
 @bp.put("/api/v1/answers/current")
 def answer_save():
-    return _ok(answer_service.save_answer(json_body()))
+    return _ok(answer_service.save_answer(json_body(), request.headers.get("X-Line-Answer-Ticket")))
 
 
 @bp.post("/api/v1/family/invitations")

@@ -4,9 +4,12 @@
 HTML画面のルートで回答本文を受け取らず、POST は受け付けない。
 """
 
-from flask import Blueprint, render_template
+import sqlite3
+
+from flask import Blueprint, current_app, render_template, request
 
 from app.demo_answers import acp_catalog, demo_catalog
+from app.services import tracking
 
 bp = Blueprint("answers", __name__)
 
@@ -14,7 +17,15 @@ bp = Blueprint("answers", __name__)
 @bp.get("/answers", strict_slashes=False)
 def index():
     """人生会議（ACP）の質問に答える画面（今牧担当の画面を統合）。"""
-    return render_template("answers/index.html", catalog=acp_catalog())
+    notice = request.args.get("notice")
+    ticket = None
+    if request.method == "GET" and tracking.canonical_id(notice):
+        try:
+            if tracking.mark(notice, "accessed"):
+                ticket = tracking.answer_ticket(notice)
+        except sqlite3.Error:
+            current_app.logger.exception("LINE通知からのアクセスを記録できませんでした。")
+    return render_template("answers/index.html", catalog=acp_catalog(), line_ticket=ticket)
 
 
 @bp.get("/note", strict_slashes=False)

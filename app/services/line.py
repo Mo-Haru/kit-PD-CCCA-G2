@@ -7,6 +7,7 @@ LINEのボタンで選んだ回答は保存しない。サーバーが回答の�
 """
 
 import re
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import click
@@ -22,6 +23,8 @@ from linebot.v3.messaging import (
 )
 from linebot.v3.webhooks import MessageEvent, PostbackEvent, TextMessageContent
 from urllib3.exceptions import HTTPError
+
+from app.services import tracking
 
 JST = ZoneInfo("Asia/Tokyo")
 TIME_PATTERN = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
@@ -42,15 +45,22 @@ def answer_url() -> str:
     return f"{base}/answers"
 
 
-def question_message() -> TextMessage:
+def question_message(notification_id=None) -> TextMessage:
     """質問と選択ボタン、回答画面へのボタンを作る。"""
     url = answer_url()
+    receipt = []
+    if notification_id:
+        url += f"?notice={notification_id}"
+        receipt.append(QuickReplyItem(action=PostbackAction(
+            label="受信確認", data=f"receipt:{notification_id}", display_text="受信を確認しました",
+        )))
     return TextMessage(
         text="【私ノート】\nこれからの生活で大切にしたい時間は？\n"
              "下のボタンから気軽に選んでみてください。\n"
              f"じっくり答えて残すときは、アプリの回答画面へ：\n{url}",
         quick_reply=QuickReply(items=[
             QuickReplyItem(action=URIAction(label="アプリで回答する", uri=url)),
+            *receipt,
             *(
                 QuickReplyItem(action=PostbackAction(
                     label=label,
@@ -94,10 +104,16 @@ def send_question() -> None:
     """ユーザーの発言を待たず、設定した1人へ質問を送る。"""
     validate_push_settings()
     with ApiClient(_configuration()) as client:
-        MessagingApi(client).push_message_with_http_info(
-            PushMessageRequest(to=current_app.config["LINE_TARGET_USER_ID"], messages=[question_message()]),
+        notification_id = tracking.start_send()
+        response = MessagingApi(client).push_message_with_http_info(
+            PushMessageRequest(to=current_app.config["LINE_TARGET_USER_ID"],
+                               messages=[question_message(notification_id)]),
+            x_line_retry_key=notification_id,
             _request_timeout=10,
         )
+        if not 200 <= response.status_code < 300:
+            raise ApiException(status=response.status_code)
+        tracking.mark(notification_id, "succeeded")
 
 
 def build_scheduler(app, scheduler_class=BlockingScheduler):
@@ -147,6 +163,10 @@ def webhook_handler() -> WebhookHandler:
 
         @handler.add(PostbackEvent)
         def answer(event):
+            if event.postback.data.startswith("receipt:"):
+                notification_id = event.postback.data.removeprefix("receipt:")
+                tracking.mark(notification_id, "received", datetime.fromtimestamp(event.timestamp / 1000, UTC))
+                return
             reply(event.reply_token, TextMessage(text=answer_reply(event.postback.data)))
 
         _handlers[secret] = handler

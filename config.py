@@ -98,6 +98,7 @@ class BaseConfig:
     LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "").strip() or None
     LINE_TARGET_USER_ID = os.environ.get("LINE_TARGET_USER_ID", "").strip() or None
     LINE_DAILY_TIME = env_or("DAILY_NOTIFICATION_TIME", "18:00")
+    LINE_TRACKING_DB = env_or("LINE_TRACKING_DB", INSTANCE_DIR / "line-tracking.sqlite3")
     # 通知から案内する回答画面のURLの元。未設定なら WEBAUTHN_ORIGIN を使う。
     APP_BASE_URL = os.environ.get("APP_BASE_URL", "").strip() or None
 

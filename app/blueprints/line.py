@@ -17,8 +17,8 @@ def callback():
     signature = request.headers.get("X-Line-Signature", "")
     if not signature:
         abort(400, "署名がありません。")
-    body = request.get_data(as_text=True)
     try:
+        body = request.get_data().decode("utf-8")
         line.webhook_handler().handle(body, signature)
     except InvalidSignatureError:
         abort(400, "署名が一致しません。")

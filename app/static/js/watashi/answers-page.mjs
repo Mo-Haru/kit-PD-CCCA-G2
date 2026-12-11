@@ -164,7 +164,7 @@ export function bindAnswersPage(root, api = client) {
   node("saveAnswers").addEventListener("click", () => run(async () => {
     saved("回答を暗号化して保存しています…");
     const items = { ...kept, ...readAnswers(root, previous) };
-    const result = await store.save(items);
+    const result = await store.save(items, root.getElementById("acp-form")?.dataset.lineTicket);
     previous = items;
     dirty = false;
     saved("回答を保存しました。");

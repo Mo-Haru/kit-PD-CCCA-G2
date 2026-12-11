@@ -8,6 +8,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import CreatedMixin, IdentityMixin, Model, UpdatedMixin, UTCDateTime, utcnow
 
 
+class PendingLineAnswer(IdentityMixin, CreatedMixin, Model):
+    """回答保存と同じトランザクションで記録する計測DBへの転記待ち。"""
+
+    __tablename__ = "pending_line_answers"
+    notification_id: Mapped[str] = mapped_column(String(36), nullable=False)
+
+
 class ExternalAccount(IdentityMixin, Model):
     __tablename__ = "external_accounts"
     __table_args__ = (

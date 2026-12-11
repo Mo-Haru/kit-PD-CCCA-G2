@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from flask import current_app
 from sqlalchemy import delete, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.crypto_contract import (
     ANSWER_ITEM_STATES,
@@ -15,6 +17,8 @@ from app.crypto_contract import (
 )
 from app.extensions import db
 from app.models import PrivateAnswerDocument, Question, QuestionCategory, SharedSnapshot, UserDataKey, utcnow
+from app.models import PendingLineAnswer
+from app.services import tracking
 from app.services.support import (
     audit,
     b64decode,
@@ -114,7 +118,7 @@ def _prune_history(user_id: str, newest: int) -> None:
     )
 
 
-def save_answer(body: dict) -> dict:
+def save_answer(body: dict, line_ticket=None) -> dict:
     user, _session, _passkey = load_login()
     expect_fields(body, FIELDS)
     rate_ident = f"user:{user.id}"
@@ -148,6 +152,11 @@ def save_answer(body: dict) -> dict:
         created_at=utcnow(),
     )
     db.session.add(document)
+    pending = None
+    notification_id = tracking.ticket_id(line_ticket)
+    if notification_id:
+        pending = PendingLineAnswer(notification_id=notification_id, created_at=document.created_at)
+        db.session.add(pending)
     try:
         # 同時の保存と同じ版になったら、ここで一意制約に当たる。古い版を消す前に確かめる。
         db.session.flush()
@@ -156,5 +165,11 @@ def save_answer(body: dict) -> dict:
         fail("revision_conflict", 409, "別の更新が入ったため、保存できませんでした。", actor_id=user.id)
     _prune_history(user.id, current + 1)
     audit("answer_saved", "answer", str(current + 1), "success", actor_id=user.id)
+    pending_id = pending.id if pending is not None else None
     commit_or_conflict("別の更新が入ったため、保存できませんでした。", code="revision_conflict")
+    if pending_id:
+        try:
+            tracking.publish_answers(pending_id)
+        except (sqlite3.Error, SQLAlchemyError):
+            current_app.logger.exception("LINE通知の回答時刻は次回の集計時に転記します。")
     return {"revision": document.revision, "document": _view(document)}

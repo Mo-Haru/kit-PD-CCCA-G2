@@ -1,0 +1,15 @@
+{
+  "name": "ACP LINE 実機テスト",
+  "image": "mcr.microsoft.com/devcontainers/python:3.14-bookworm",
+  "forwardPorts": [5000],
+  "portsAttributes": {
+    "5000": { "label": "ACP アンケート", "onAutoForward": "notify" }
+  },
+  "secrets": {
+    "LINE_CHANNEL_SECRET": { "description": "Messaging APIチャネルのチャネルシークレット（Webhook署名検証用）" },
+    "LINE_CHANNEL_ACCESS_TOKEN": { "description": "同じチャネルの有効なチャネルアクセストークン（通知送信用）" },
+    "LINE_TARGET_USER_ID": { "description": "テスト通知の受信者のユーザーID（Uから始まる33文字）" }
+  },
+  "postCreateCommand": "bash .devcontainer/acp.sh setup",
+  "waitFor": "postCreateCommand"
+}

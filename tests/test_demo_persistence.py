@@ -1,17 +1,19 @@
 """Cross-language crypto + real API flow on an isolated SQLite file, no dev DB."""
 
 import json
-import selectors
+import re
 import subprocess
 from datetime import timedelta
 from pathlib import Path
+from queue import Queue
+from threading import Thread
 
 from app import create_app
 from app.demo_answers import demo_catalog, seed_demo_questions
 from app.extensions import db
 from app.models import AuditLog, FamilyShareOwnerCopy, FamilyShareVersion, PrivateAnswerDocument, QrShare, QrShareVersion, utcnow
 from app.services.support import b64encode
-from app.services import qr_service
+from app.services import qr_service, tracking
 from config import TestingConfig
 from tests.soft_passkey import SoftPasskey
 
@@ -21,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_fixture_persists_and_shares_through_real_crypto_and_apis(tmp_path, monkeypatch):
     class IsolatedConfig(TestingConfig):
         SQLALCHEMY_DATABASE_URI = "sqlite:///" + (tmp_path / "demo-flow.db").as_posix()
+        LINE_TRACKING_DB = tmp_path / "tracking.db"
         RATELIMIT_ENABLED = False
 
     app = create_app(IsolatedConfig)
@@ -30,21 +33,30 @@ def test_fixture_persists_and_shares_through_real_crypto_and_apis(tmp_path, monk
         db.create_all()
         seed_demo_questions()
         fixture = demo_catalog()
+        notice = tracking.start_send()
+    page = clients["A"].get(f"/answers?notice={notice}")
+    ticket = re.search(r'data-line-ticket="([^"]+)"', page.text)[1]
     clock = [utcnow()]
     monkeypatch.setattr(qr_service, "utcnow", lambda: clock[0])
     requests = []
     process = subprocess.Popen(
         ["node", "tests/demo_persistence_flow.mjs"], cwd=ROOT,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, bufsize=1,
+        text=True, encoding="utf-8", bufsize=1,
     )
-    selector = selectors.DefaultSelector()
-    selector.register(process.stdout, selectors.EVENT_READ)
+    # Windows の select() は子プロセスの標準出力を監視できない。
+    lines = Queue()
+    def read_lines():
+        for line in process.stdout:
+            lines.put(line)
+        lines.put("")
+
+    reader = Thread(target=read_lines)
+    reader.start()
     outcome = None
     try:
         for _ in range(300):
-            assert selector.select(timeout=15), "Node/Flask test bridge timed out"
-            line = process.stdout.readline()
+            line = lines.get(timeout=15)
             assert line, "Node/Flask test bridge ended unexpectedly"
             message = json.loads(line)
             kind = message["kind"]
@@ -52,7 +64,7 @@ def test_fixture_persists_and_shares_through_real_crypto_and_apis(tmp_path, monk
                 outcome = message
                 break
             if kind == "fixture":
-                reply = {"fixture": fixture}
+                reply = {"fixture": fixture, "lineTicket": ticket}
             elif kind == "credential":
                 passkey = passkeys[message["actor"]]
                 operation = passkey.register if message["operation"] == "register" else passkey.authenticate
@@ -88,13 +100,14 @@ def test_fixture_persists_and_shares_through_real_crypto_and_apis(tmp_path, monk
         assert outcome and outcome["kind"] == "done", outcome
         assert process.wait(timeout=5) == 0
     finally:
-        selector.close()
         if process.poll() is None:
             process.kill()
+        reader.join(timeout=5)
         process.communicate(timeout=5)
     # Reopen the file through a fresh app/engine to verify actual persistence.
     reopened = create_app(IsolatedConfig)
     with reopened.app_context():
+        assert tracking.totals()["answered"] == 1
         assert db.session.query(PrivateAnswerDocument).count() == 5
         assert db.session.query(QrShare).count() == 4
         assert db.session.query(FamilyShareVersion).count() == 4

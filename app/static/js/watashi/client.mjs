@@ -378,7 +378,7 @@ export async function logout() {
   return result;
 }
 
-export async function saveAnswerDocument(items, expectedRevision) {
+export async function saveAnswerDocument(items, expectedRevision, lineTicket) {
   if (!vault.storageKey) throw new Error("先にパスキーで鍵を解除してください。");
   if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
     const error = new Error("編集を始めた版を指定してください。最新版への自動付け替えはしません。");
@@ -397,6 +397,7 @@ export async function saveAnswerDocument(items, expectedRevision) {
   });
   return api("/api/v1/answers/current", {
     method: "PUT",
+    headers: lineTicket ? { "X-Line-Answer-Ticket": lineTicket } : {},
     body: {
       expected_revision: expectedRevision,
       data_key_id: vault.dataKeyId,
