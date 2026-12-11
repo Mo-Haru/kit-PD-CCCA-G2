@@ -266,7 +266,7 @@ def test_csrf_and_rate_limit_create_nothing(app):
         assert db.session.query(User).count() == 0
 
 
-def test_sensitive_pages_keep_other_pages_unstyled_by_csp(client):
+def test_sensitive_pages_and_site_wide_csp(client):
     auth = client.get("/auth")
     assert auth.status_code == 200
     assert "パスキーをすべて失う" in auth.get_data(as_text=True)
@@ -281,8 +281,11 @@ def test_sensitive_pages_keep_other_pages_unstyled_by_csp(client):
         page = client.get(path)
         assert "no-store" in page.headers["Cache-Control"]
         assert "unsafe-inline" not in page.headers["Content-Security-Policy"]
+    # CSPはホームにも付ける（2026-12 から全ページ）。保存を禁じる no-store は保護する画面だけ。
     home = client.get("/")
-    assert "Content-Security-Policy" not in home.headers
+    assert "script-src 'self'" in home.headers["Content-Security-Policy"]
+    assert "unsafe-inline" not in home.headers["Content-Security-Policy"]
+    assert "no-store" not in home.headers.get("Cache-Control", "")
     assert home.headers["X-Content-Type-Options"] == "nosniff"
     family = client.get("/family")
     transfer = client.get("/transfer")

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import ipaddress
+import json
 from datetime import datetime, timedelta, timezone
 
 from flask import current_app, jsonify, request
@@ -326,24 +328,69 @@ def touch_flow() -> tuple[bytes, str | None]:
     return hashlib.sha256(raw.encode("ascii")).digest(), fresh
 
 
-def consume_challenge(purpose: str, *, user_id: str | None = None) -> WebAuthnChallenge:
+def challenge_from_credential(credential) -> bytes | None:
+    """パスキー応答の clientDataJSON から、ブラウザが署名したチャレンジ（32バイト）を取り出す。
+
+    取り出せないときは None。ここでは署名を検証しない（検証は webauthn ライブラリが行い、
+    そこでも同じチャレンジとの一致を確かめる）。どのチャレンジ行を消費するかを決めるためだけに使う。
+    """
+    if not isinstance(credential, dict):
+        return None
+    response = credential.get("response")
+    if not isinstance(response, dict):
+        return None
+    encoded = response.get("clientDataJSON")
+    if not isinstance(encoded, str) or not encoded or len(encoded) > 8192:
+        return None
+    try:
+        data = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    except (ValueError, binascii.Error):
+        return None
+    value = data.get("challenge") if isinstance(data, dict) else None
+    if not isinstance(value, str) or not value or len(value) > 64:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except (ValueError, binascii.Error):
+        return None
+    return raw if len(raw) == 32 else None
+
+
+def consume_challenge(purpose: str, *, credential, user_id: str | None = None,
+                      session_id: str | None = None) -> WebAuthnChallenge:
+    """パスキー応答が署名したチャレンジの行だけを、1回だけ消費する。
+
+    以前は「同じ手続きCookie・用途の最新の行」を消費していたため、複数のタブで同時に手続きを始めると、
+    あるタブの応答が別のタブのチャレンジを消費し、両方とも失敗していた。
+    今は応答の clientDataJSON に入っているチャレンジで行を特定し、用途・手続きCookie・利用者・
+    ログインセッション（session_id を渡したとき）・期限・未使用を、条件付きUPDATE 1回で確かめて消費する。
+    """
     raw = request.cookies.get("wn_flow")
     if not raw:
         fail("challenge_invalid", 400, "認証の手続きが見つかりません。最初からやり直してください。",
              action="auth_challenge", target_type="webauthn_challenge")
     flow_hash = hashlib.sha256(raw.encode("ascii")).digest()
     now = utcnow()
+    signed = challenge_from_credential(credential)
+    if signed is None:
+        # 応答の形が正しくないときは、どの行も消費しない（他のタブの手続きを巻き込まない）。
+        fail("challenge_invalid", 400, "認証の手続きが見つかりません。最初からやり直してください。",
+             action="auth_challenge", target_type="webauthn_challenge")
     query = db.session.query(WebAuthnChallenge).filter_by(
-        purpose=purpose, flow_binding_hash=flow_hash, consumed_at=None,
+        challenge=signed, purpose=purpose, flow_binding_hash=flow_hash,
     )
     if user_id is not None:
         query = query.filter(WebAuthnChallenge.user_id == user_id)
     else:
         query = query.filter(WebAuthnChallenge.user_id.is_(None))
-    row = query.order_by(WebAuthnChallenge.created_at.desc()).first()
+    row = query.one_or_none()
     if row is None:
         fail("challenge_invalid", 400, "認証の手続きが見つかりません。最初からやり直してください。",
              action="auth_challenge", target_type="webauthn_challenge")
+    if session_id is not None and (row.request_options or {}).get("session_id") != session_id:
+        # ログイン後の手続きは、始めたときのログインセッションでだけ完了できる。
+        fail("challenge_invalid", 400, "認証の手続きが見つかりません。最初からやり直してください。",
+             action="auth_challenge", target_type="webauthn_challenge", target_id=row.id)
     updated = db.session.execute(
         update(WebAuthnChallenge).where(
             WebAuthnChallenge.id == row.id,

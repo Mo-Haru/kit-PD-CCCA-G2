@@ -106,7 +106,8 @@ def _new_challenge(purpose: str, flow_hash: bytes, options: dict, user_id: str |
 
 
 def _start_challenge(purpose: str, user_id: str | None, extra: dict, prf_input: bytes,
-                     registration: bool, allow_ids: list[bytes] | None = None) -> ActionResult:
+                     registration: bool, allow_ids: list[bytes] | None = None,
+                     session_id: str | None = None) -> ActionResult:
     enforce_rate("auth_options")
     rp_id, rp_name, _origin = _rp()
     challenge = secrets.token_bytes(32)
@@ -138,6 +139,9 @@ def _start_challenge(purpose: str, user_id: str | None, extra: dict, prf_input: 
     stored = dict(extra)
     stored["challenge_b64"] = b64encode(challenge)
     stored["prf_input"] = b64encode(prf_input)
+    if session_id is not None:
+        # ログイン後の手続きは、始めたログインセッションに結び付ける。応答（body）には載せない。
+        stored["session_id"] = session_id
     _new_challenge(purpose, flow_hash, stored, user_id)
     body = {"public_key": public_key, "prf_input": b64encode(prf_input)}
     body.update({key: value for key, value in extra.items() if key != "challenge_b64"})
@@ -281,8 +285,8 @@ def _issue_session(user: User, passkey: PasskeyCredential, now):
 def finish_registration(body: dict) -> ActionResult:
     enforce_rate("auth_verify")
     expect_fields(body, {"credential", "envelope", "encryption_public_key", "key_bundle", "label"})
-    challenge = consume_challenge("register")
     credential = _credential(body)
+    challenge = consume_challenge("register", credential=credential)
     verified = _verify_registration(credential, challenge.challenge)
     if db.session.query(PasskeyCredential).filter_by(credential_id=verified.credential_id).first():
         fail("credential_exists", 409, "このパスキーはすでに登録されています。")
@@ -410,8 +414,8 @@ def latest_bundle(user_id: str, data_key_id: str) -> UserKeyBundle | None:
 def finish_login(body: dict) -> ActionResult:
     enforce_rate("auth_verify")
     expect_fields(body, {"credential"})
-    challenge = consume_challenge("login")
     credential = _credential(body)
+    challenge = consume_challenge("login", credential=credential)
     passkey = _passkey_by_credential(credential)
     user = db.session.get(User, passkey.user_id)
     if user is None or user.status != "active":
@@ -490,6 +494,7 @@ def begin_unlock() -> ActionResult:
     prf_input = wrapped.prf_input
     result = _start_challenge(
         "reauthenticate", user.id, {"passkey_id": passkey.id}, prf_input, False, [passkey.credential_id],
+        session_id=session_row.id,
     )
     result.body["envelope"] = envelope_view(wrapped)
     bundle = latest_bundle(user.id, wrapped.data_key_id)
@@ -501,10 +506,11 @@ def finish_unlock(body: dict) -> ActionResult:
     enforce_rate("auth_verify")
     expect_fields(body, {"credential"})
     user, session_row, passkey = load_login()
-    challenge = consume_challenge("reauthenticate", user_id=user.id)
+    credential = _credential(body)
+    challenge = consume_challenge("reauthenticate", credential=credential, user_id=user.id,
+                                  session_id=session_row.id)
     if challenge.request_options.get("passkey_id") != passkey.id:
         fail("webauthn_invalid", 400, "パスキーの検証に失敗しました。")
-    credential = _credential(body)
     _user_handle_matches(credential, user)
     verified = _verify_assertion(credential, challenge.challenge, passkey.public_key, passkey.sign_count)
     if not _same_bytes(verified.credential_id, passkey.credential_id):
@@ -580,7 +586,7 @@ def begin_add_passkey() -> ActionResult:
         "add_passkey", user.id,
         {"data_key_id": data_key.id, "display_name": user.display_name or "利用者",
          "user_handle": b64encode(user.webauthn_user_handle)},
-        prf_input, True, [row.credential_id for row in existing],
+        prf_input, True, [row.credential_id for row in existing], session_id=session_row.id,
     )
 
 
@@ -589,8 +595,9 @@ def finish_add_passkey(body: dict) -> ActionResult:
     expect_fields(body, {"credential", "envelope", "label"})
     user, session_row, _current = load_login()
     require_reauth(session_row)
-    challenge = consume_challenge("add_passkey", user_id=user.id)
     credential = _credential(body)
+    challenge = consume_challenge("add_passkey", credential=credential, user_id=user.id,
+                                  session_id=session_row.id)
     verified = _verify_registration(credential, challenge.challenge)
     if db.session.query(PasskeyCredential).filter_by(credential_id=verified.credential_id).first():
         fail("credential_exists", 409, "このパスキーはすでに登録されています。", actor_id=user.id)
@@ -619,6 +626,7 @@ def begin_passkey_proof(passkey_id: str) -> ActionResult:
         fail("key_unavailable", 409, "このパスキーで解除できる鍵が見つかりません。", actor_id=user.id)
     result = _start_challenge(
         "prove_passkey", user.id, {"passkey_id": passkey.id}, wrapped.prf_input, False, [passkey.credential_id],
+        session_id=session_row.id,
     )
     result.body["envelope"] = envelope_view(wrapped)
     return result
@@ -632,10 +640,11 @@ def finish_passkey_proof(passkey_id: str, body: dict) -> dict:
     passkey = db.session.get(PasskeyCredential, passkey_id)
     if passkey is None or passkey.user_id != user.id or passkey.revoked_at is not None:
         fail("not_found", 404, "パスキーが見つかりません。", actor_id=user.id)
-    challenge = consume_challenge("prove_passkey", user_id=user.id)
+    credential = _credential(body)
+    challenge = consume_challenge("prove_passkey", credential=credential, user_id=user.id,
+                                  session_id=session_row.id)
     if challenge.request_options.get("passkey_id") != passkey.id:
         fail("webauthn_invalid", 400, "パスキーの検証に失敗しました。", actor_id=user.id)
-    credential = _credential(body)
     _user_handle_matches(credential, user)
     verified = _verify_assertion(credential, challenge.challenge, passkey.public_key, passkey.sign_count)
     if not _same_bytes(verified.credential_id, passkey.credential_id):

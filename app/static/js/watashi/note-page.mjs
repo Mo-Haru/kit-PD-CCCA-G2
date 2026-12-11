@@ -82,8 +82,13 @@ export function bindNotePage(root, api = client) {
       show("ログインすると、回答の進み具合を確認できます。");
       return;
     }
-    if (api.getUnlockState().unlocked) await load();
-    else await unlockAndLoad();
+    if (api.getUnlockState().unlocked) {
+      await load();
+      return;
+    }
+    // 開いた直後には、パスキーの確認を自動で始めない。利用者がボタンを押したときに始める。
+    // （iOSなどでは、利用者の操作から始まっていないパスキーの確認が断られることがあるため）
+    show("回答は暗号化されています。「回答の暗号化を解除」を押すと、パスキーで解除して表示します。");
   });
 }
 

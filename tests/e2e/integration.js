@@ -46,9 +46,28 @@ async function statusText(page) {
   });
 }
 
-// 回答の画面を開く。開くと自動で解除し、保存済みの回答を読み込むまで待つ。
+// 開いた直後は自動で解除しない（PR1）。「回答の暗号化を解除」が押せるようになったら押して、解除を始める。
+// 開いた時点ですでに解除済みのとき（将来、鍵を画面間で保つ場合）は、押さずに進む。
+// which: "answers"（回答の画面）か "note"（わたしノート）。ページのCSPで eval は使えないので、関数は渡さない。
+async function unlockByButton(page, which) {
+  await page.waitForFunction((kind) => {
+    const button = document.querySelector("#unlock-here");
+    const ready = kind === "answers"
+      ? !document.querySelector("#acp-fields").disabled
+      : document.querySelector("#status").textContent.includes("表示しています");
+    return (button && !button.hidden && !button.disabled) || ready || !document.querySelector("#site-alert").hidden;
+  }, which, { timeout: 15000 });
+  if (await page.isVisible("#unlock-here")) await page.click("#unlock-here");
+}
+
+// 回答の画面を開き、解除ボタンを押して、保存済みの回答を読み込むまで待つ。
 async function openAnswers(page, hash = "") {
   await page.goto(`${BASE}/answers${hash}`);
+  await waitAnswersUnlocked(page);
+}
+
+async function waitAnswersUnlocked(page) {
+  await unlockByButton(page, "answers");
   await page.waitForFunction(() => !document.querySelector("#acp-fields").disabled
     || !document.querySelector("#site-alert").hidden, null, { timeout: 15000 });
 }
@@ -60,6 +79,7 @@ async function choose(page, number, label) {
 
 async function openNote(page) {
   await page.goto(`${BASE}/note`);
+  await unlockByButton(page, "note");
   await page.waitForFunction(() => document.querySelector("#status").textContent.includes("表示しています")
     || document.querySelector("#status").textContent.includes("ありません")
     || !document.querySelector("#site-alert").hidden, null, { timeout: 15000 });
@@ -91,7 +111,7 @@ async function lineCallback(body, signature) {
   // ── 1. 回答の画面（今牧担当） ──
   const S1 = "1 回答の画面";
   await openAnswers(A.page);
-  record(S1, "開くと自動で解除し、入力できる", !(await A.page.isDisabled("#acp-fields")), await statusText(A.page));
+  record(S1, "開いた直後は自動で解除せず、解除ボタンを押すと入力できる", !(await A.page.isDisabled("#acp-fields")), await statusText(A.page));
   const counts = await A.page.evaluate(() => ({
     questions: document.querySelectorAll("[data-acp-question]").length,
     page1: document.querySelectorAll("#page1 [data-acp-question]").length,
@@ -166,7 +186,7 @@ async function lineCallback(body, signature) {
   await A.page.waitForTimeout(1200); // 進捗バーが伸びる動き（0.9秒）を待つ
   await A.page.screenshot({ path: `${OUT}/2-note.png`, fullPage: true });
   await A.page.locator(".note-item").nth(10).getByRole("link", { name: "書き直す" }).click();
-  await A.page.waitForFunction(() => !document.querySelector("#acp-fields").disabled, null, { timeout: 15000 });
+  await waitAnswersUnlocked(A.page);
   const landed = await A.page.evaluate(() => {
     const target = document.getElementById(location.hash.slice(1));
     return { page2: !document.querySelector("#page2").hidden, inPage2: document.querySelector("#page2").contains(target) };
@@ -174,7 +194,7 @@ async function lineCallback(body, signature) {
   record(S2, "「書き直す」で回答の画面の、その質問のあるページ（2ページ目）を開く", landed.page2 && landed.inPage2, JSON.stringify(landed));
   await openNote(A.page);
   await A.page.locator(".note-item").last().getByRole("link", { name: "書き直す" }).click();
-  await A.page.waitForFunction(() => !document.querySelector("#acp-fields").disabled, null, { timeout: 15000 });
+  await waitAnswersUnlocked(A.page);
   await A.page.waitForTimeout(300);
   const freeLanded = await A.page.evaluate(() => {
     const target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
@@ -208,7 +228,7 @@ async function lineCallback(body, signature) {
   await guestPage.check("#privacy-consent");
   await guestPage.click("#register");
   await guestPage.waitForURL(/\/answers#q-/, { timeout: 20000 }).catch(() => {});
-  await guestPage.waitForFunction(() => !document.querySelector("#acp-fields").disabled, null, { timeout: 15000 }).catch(() => {});
+  await waitAnswersUnlocked(guestPage).catch(() => {});
   const back = await guestPage.evaluate(() => ({
     url: location.pathname + location.hash,
     page2: !document.querySelector("#page2").hidden,

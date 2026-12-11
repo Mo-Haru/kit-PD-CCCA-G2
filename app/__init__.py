@@ -25,6 +25,8 @@ CSRF_EXEMPT = {
     "protection_api.qr_start",
     "protection_api.qr_cancel",
     "protection_api.transfer_bind",
+    # 診断記録。ログイン前・CSRF Cookie未発行のページの失敗も送れるようにする。決まった値だけを受け付ける。
+    "protection_api.client_event",
 }
 
 
@@ -126,6 +128,13 @@ def register_protection(app):
     def protect_response(response):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        # CSPはホームを含むすべての応答に付ける。どの画面にもインラインのscriptやstyleはなく、
+        # 読み込むのは同一オリジンのファイルだけなので、保護する画面と同じ方針をそのまま使える。
+        response.headers["Content-Security-Policy"] = CSP
+        if request.path.startswith("/static/"):
+            # JSやCSSは、更新のたびに新旧が混ざらないよう、使う前に毎回サーバーへ確認させる
+            # （変わっていなければ304で中身は送らない）。CDN（Cloudflare）側の設定は公開手順で別に確認する。
+            response.headers["Cache-Control"] = "no-cache"
         if request.path.startswith(SENSITIVE_PREFIXES):
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Frame-Options"] = "DENY"

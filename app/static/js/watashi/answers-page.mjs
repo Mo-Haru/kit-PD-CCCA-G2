@@ -214,9 +214,13 @@ export function bindAnswersPage(root, api = client) {
       show("ログインすると、回答を暗号化して保存できます。");
       return;
     }
-    // 開いたらすぐ、パスキーの確認（解除）を始める。取り消したときは、ボタンで続ける。
-    if (api.getUnlockState().unlocked) await load();
-    else await unlockAndLoad();
+    if (api.getUnlockState().unlocked) {
+      await load();
+      return;
+    }
+    // 開いた直後には、パスキーの確認を自動で始めない。利用者がボタンを押したときに始める。
+    // （iOSなどでは、利用者の操作から始まっていないパスキーの確認が断られることがあるため）
+    show("回答は暗号化されています。「回答の暗号化を解除」を押すと、パスキーで解除して読み込みます。");
   });
 }
 
