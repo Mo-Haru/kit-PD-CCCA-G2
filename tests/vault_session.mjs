@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { bytesToB64url } from "../app/static/js/watashi/bytes.mjs";
 import { createDeviceKey, openSessionVault, sealSessionVault } from "../app/static/js/watashi/crypto.mjs";
 import {
-  decodePayload, encodePayload, persistVault, restoreVault, sessionTimes,
+  decodePayload, encodePayload, persistVault, restoreVault, sessionTimes, shouldReplace,
 } from "../app/static/js/watashi/vault-session.mjs";
 
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
@@ -85,7 +85,8 @@ function serverView(secret, overrides = {}) {
     assert.ok(!flat.includes(bytesToB64url(secretValue)), "生の値を保存しない");
   }
   assert.deepEqual(Object.keys(stored).sort(),
-    ["absoluteExpiresAt", "ciphertext", "dataKeyId", "deviceKey", "innerNonce", "keySessionId", "outerNonce", "userId", "v"]);
+    ["absoluteExpiresAt", "ciphertext", "dataKeyId", "deviceKey", "innerNonce", "issuedAt", "keySessionId", "outerNonce",
+      "userId", "v"]);
 
   // サーバーが鍵片を返せば、パスキーなしで開ける。
   const calls = [];
@@ -143,6 +144,31 @@ function serverView(secret, overrides = {}) {
   const none = { available: false, async get() { return null; }, async put() { throw new Error("x"); }, async remove() { return false; } };
   assert.equal(await persistVault(none, { keySession: sessionTimes(serverView(random(32))), serverSecret: random(32), vault }), false);
   assert.equal(await restoreVault(none, async () => { throw new Error("呼ばれない"); }), null);
+}
+
+// ---- 古いタブの遅れた保存は、新しく発行された解除状態の記録を上書きしない ----
+{
+  assert.equal(shouldReplace(null, { keySessionId: "a", issuedAt: 1 }), true, "記録がなければ保存する");
+  assert.equal(shouldReplace({ keySessionId: "a", issuedAt: 5 }, { keySessionId: "a", issuedAt: 5 }), true, "同じ解除状態は置き換える");
+  assert.equal(shouldReplace({ keySessionId: "new", issuedAt: 20 }, { keySessionId: "old", issuedAt: 10 }), false,
+    "後に発行された記録を、先に発行された記録で上書きしない");
+  assert.equal(shouldReplace({ keySessionId: "old", issuedAt: 10 }, { keySessionId: "new", issuedAt: 20 }), true);
+  assert.equal(shouldReplace({ keySessionId: "x" }, { keySessionId: "y", issuedAt: 1 }), true, "発行時刻のない古い形の記録は置き換える");
+  assert.equal(sessionTimes(serverView(random(32), { issued_at: "2026-12-11T06:00:00.123Z" })).issuedAt,
+    Date.parse("2026-12-11T06:00:00.123Z"));
+}
+
+// ---- このブラウザでロック済みの解除状態は、サーバーが有効と答えても戻さない ----
+{
+  const store = memoryStore();
+  const secret = random(32);
+  await persistVault(store, { keySession: sessionTimes(serverView(secret)), serverSecret: secret.slice(), vault });
+  let asked = false;
+  const blocked = await restoreVault(store, async () => { asked = true; return { key_session: serverView(secret) }; },
+    Date.now(), { blocked: (id) => id === "ks-1" });
+  assert.equal(blocked, null);
+  assert.equal(asked, false, "サーバーに鍵片を求めない");
+  assert.equal(store.record, null, "記録を消す");
 }
 
 console.log("Vault session passed");

@@ -81,6 +81,7 @@ def register_commands(app):
 
     app.cli.add_command(init_db_command)
     app.cli.add_command(revoke_login_sessions_command)
+    app.cli.add_command(purge_key_sessions_command)
     app.cli.add_command(seed_answer_demo_command)
     app.cli.add_command(seed_questions_command)
     app.cli.add_command(line_send_command)
@@ -181,3 +182,19 @@ def revoke_login_sessions_command(yes):
     audit("sessions_revoked_by_admin", "auth_session", None, "success")
     db.session.commit()
     click.echo(f"ログインセッション {sessions} 件と、鍵の解除状態 {secrets} 件を失効させました。データは削除していません。")
+
+
+@click.command("purge-key-sessions")
+@with_appcontext
+def purge_key_sessions_command():
+    """期限の切れた鍵の解除状態（サーバーの鍵片）を、DB から消す（値を NULL にする）。
+
+    期限を過ぎた鍵片は、消す前でも API では返さない。このコマンドは、DB に残る値そのものを消すためのもの。
+    公開環境では、systemd のタイマーなどで5分ごとに実行する（docs/deploy/2026-12-key-session-followup.md）。
+    行は消さず、何度実行しても同じ結果になる。
+    """
+    from app.services import key_session_service
+
+    erased = key_session_service.erase_expired()
+    db.session.commit()
+    click.echo(f"期限の切れた鍵の解除状態 {erased} 件を消去しました。")
