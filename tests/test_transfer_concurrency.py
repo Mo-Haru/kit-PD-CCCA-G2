@@ -9,7 +9,9 @@ from app.models import DeviceMigration, PasskeyCredential
 from app.services import transfer_service
 from config import TestingConfig
 from tests.soft_passkey import SoftPasskey
-from tests.test_protection import ORIGIN, b64encode, envelope, hpke_keypair, hpke_seal, login, post, register
+from tests.test_protection import (
+    ORIGIN, b64encode, envelope, hpke_keypair, hpke_seal, login, post, register, with_step_up,
+)
 
 
 def file_app(tmp_path):
@@ -30,7 +32,8 @@ def bundled_migration(app):
     """移行元の承認と鍵束の送信まで済ませ、移行先がパスキーを登録する直前の状態を作る。"""
     source = app.test_client()
     source_passkey, _owner, _public = register(source, "移行する人")
-    migration_id = post(source, "/api/v1/transfer/start").get_json()["migration"]["id"]
+    migration_id = post(source, "/api/v1/transfer/start",
+                        with_step_up(source, "transfer_start", "", {})).get_json()["migration"]["id"]
     target = app.test_client()
     public, _private = hpke_keypair()
     bound = post(target, "/api/v1/transfer/bind", {"migration_id": migration_id, "target_public_key": b64encode(public)})
@@ -142,7 +145,8 @@ def test_cancelled_migration_cannot_be_advanced_by_a_late_step(tmp_path, monkeyp
     app = file_app(tmp_path)
     source = app.test_client()
     register(source, "移行する人")
-    migration_id = post(source, "/api/v1/transfer/start").get_json()["migration"]["id"]
+    migration_id = post(source, "/api/v1/transfer/start",
+                        with_step_up(source, "transfer_start", "", {})).get_json()["migration"]["id"]
     target = app.test_client()
     public, _private = hpke_keypair()
     bound = post(target, "/api/v1/transfer/bind", {"migration_id": migration_id, "target_public_key": b64encode(public)})

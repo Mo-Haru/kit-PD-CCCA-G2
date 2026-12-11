@@ -120,6 +120,8 @@ def register(client, name="利用者", public_key=None, synced=True):
         "key_bundle": bundle(),
     })
     assert created.status_code == 200, created.get_json()
+    # このクライアントがいまログインしているパスキー。操作専用の再認証（with_step_up）で使う。
+    client.soft_passkey = passkey
     return passkey, created.get_json(), public_key
 
 
@@ -127,7 +129,19 @@ def login(client, passkey, origin=ORIGIN, sign_count=None):
     options = post(client, "/api/v1/auth/login/options", {})
     assert options.status_code == 200, options.get_json()
     credential = passkey.authenticate(options.get_json()["public_key"], origin, sign_count=sign_count)
-    return post(client, "/api/v1/auth/login/verify", {"credential": credential}), credential
+    response = post(client, "/api/v1/auth/login/verify", {"credential": credential})
+    if response.status_code == 200:
+        client.soft_passkey = passkey
+    return response, credential
+
+
+def with_step_up(client, operation, target, body, passkey=None):
+    """重要な操作の本文に、その操作・対象・内容のための本人確認（step_up）を付けて返す。"""
+    passkey = passkey or client.soft_passkey
+    options = post(client, "/api/v1/auth/step-up/options", {"operation": operation, "target": target, "params": body})
+    assert options.status_code == 200, options.get_json()
+    credential = passkey.authenticate(options.get_json()["public_key"], ORIGIN)
+    return {**body, "step_up": {"credential": credential}}
 
 
 def unlock(client, passkey):
@@ -201,7 +215,7 @@ def test_webauthn_rejects_bad_origin_replay_expiry_and_handle(client, app):
 
 def test_bad_signature_does_not_revoke_existing_passkey(client, app):
     passkey, _created, _public = register(client)
-    options = post(client, "/api/v1/auth/passkeys/options")
+    options = post(client, "/api/v1/auth/passkeys/options", with_step_up(client, "add_passkey", "", {}))
     assert options.status_code == 200, options.get_json()
     second = SoftPasskey()
     added = post(client, "/api/v1/auth/passkeys/verify", {
@@ -230,7 +244,12 @@ def test_last_passkey_requires_explicit_confirmation(client):
     refused = post(client, f"/api/v1/auth/passkeys/{passkey_id}/disable", {})
     assert refused.status_code == 409
     assert refused.get_json()["error"] == "last_passkey"
-    confirmed = post(client, f"/api/v1/auth/passkeys/{passkey_id}/disable", {"confirm_last": True})
+    # 確認済みのパスキーの無効化には、この操作のための本人確認が要る。
+    unconfirmed = post(client, f"/api/v1/auth/passkeys/{passkey_id}/disable", {"confirm_last": True})
+    assert unconfirmed.status_code == 403
+    assert unconfirmed.get_json()["error"] == "step_up_required"
+    confirmed = post(client, f"/api/v1/auth/passkeys/{passkey_id}/disable",
+                     with_step_up(client, "disable_passkey", passkey_id, {"confirm_last": True}))
     assert confirmed.status_code == 200
     failed, _credential = login(client, passkey)
     assert failed.status_code == 400
@@ -363,7 +382,8 @@ def invite_and_confirm(owner_client, recipient):
     assert requested.status_code == 200, requested.get_json()
     invitation_id = invited.get_json()["invitation"]["id"]
     code = requested.get_json()["confirmation"]["code"]
-    confirmed = post(owner_client, f"/api/v1/family/invitations/{invitation_id}/confirm", {"code": code})
+    confirmed = post(owner_client, f"/api/v1/family/invitations/{invitation_id}/confirm",
+                     with_step_up(owner_client, "confirm_family", invitation_id, {"code": code}))
     assert confirmed.status_code == 200, confirmed.get_json()
     return confirmed.get_json()["connection_id"]
 
@@ -493,11 +513,11 @@ def test_recipient_key_rotation_blocks_stale_update(client, app):
     assert created.status_code == 200, created.get_json()
     unlock(recipient, _passkey)
     new_public, _new_private = hpke_keypair()
-    changed = post(recipient, "/api/v1/encryption-keys", {
+    changed = post(recipient, "/api/v1/encryption-keys", with_step_up(recipient, "rotate_receive_key", "", {
         "public_key": b64encode(new_public),
         "replaces": body["encryption_key_id"],
         "acknowledge_key_change": True,
-    })
+    }))
     assert changed.status_code == 200, changed.get_json()
     with app.app_context():
         share = db.session.get(FamilyShare, share_id)
@@ -669,7 +689,9 @@ def test_emergency_qr_parallel_attempts(tmp_path):
 
 def test_migration_keeps_source_until_target_confirms(client, app):
     source_passkey, _owner, _public = register(client, "移行する人")
-    started = post(client, "/api/v1/transfer/start")
+    # 端末移行の開始には、この操作のための本人確認が要る。
+    assert post(client, "/api/v1/transfer/start").get_json()["error"] == "step_up_required"
+    started = post(client, "/api/v1/transfer/start", with_step_up(client, "transfer_start", "", {}))
     assert started.status_code == 200, started.get_json()
     migration_id = started.get_json()["migration"]["id"]
     target = app.test_client()
@@ -741,7 +763,14 @@ def test_migration_keeps_source_until_target_confirms(client, app):
     acknowledged = post(target, f"/api/v1/transfer/{migration_id}/decrypt-confirmed", {})
     assert acknowledged.status_code == 200, acknowledged.get_json()
     assert acknowledged.get_json()["decrypt_confirmed"] is True
-    done = post(target, f"/api/v1/transfer/{migration_id}/finalize", {"confirmed": True})
+    # 完了（古いパスキーの無効化）には、この移行の完了のための本人確認（新しいパスキー）が要る。
+    unproven = post(target, f"/api/v1/transfer/{migration_id}/finalize", {"confirmed": True})
+    assert unproven.status_code == 403
+    assert unproven.get_json()["error"] == "step_up_required"
+    still_source, _credential = login(app.test_client(), source_passkey)
+    assert still_source.status_code == 200
+    done = post(target, f"/api/v1/transfer/{migration_id}/finalize",
+                with_step_up(target, "transfer_finalize", migration_id, {"confirmed": True}))
     assert done.status_code == 200, done.get_json()
     revoked, _credential = login(app.test_client(), source_passkey)
     assert revoked.status_code == 400
@@ -751,7 +780,7 @@ def test_migration_keeps_source_until_target_confirms(client, app):
 
 def test_cancelled_or_expired_migration_keeps_source_passkey(client, app):
     source_passkey, _owner, _public = register(client)
-    started = post(client, "/api/v1/transfer/start").get_json()["migration"]["id"]
+    started = post(client, "/api/v1/transfer/start", with_step_up(client, "transfer_start", "", {})).get_json()["migration"]["id"]
     target = app.test_client()
     public, _private = hpke_keypair()
     post(target, "/api/v1/transfer/bind", {"migration_id": started, "target_public_key": b64encode(public)})
@@ -787,6 +816,9 @@ def test_stale_answer_revision_keeps_the_first_writer(client, app):
     other = app.test_client()
     logged, _credential = login(other, passkey)
     assert logged.status_code == 200
+    # 回答の保存は、鍵を解除しているログインセッションだけができる。
+    assert put(other, "/api/v1/answers/current", {}).get_json()["error"] == "reauth_required"
+    unlock(other, passkey)
     first_bytes = b"editor-b-ciphertext"
     second_bytes = b"editor-a-stale-text"
     saved = put(client, "/api/v1/answers/current", {
@@ -859,7 +891,11 @@ def test_family_expiry_disconnect_and_reconnect_keeps_old_share_stopped(client, 
         version_before = row.current_version
         db.session.commit()
     assert recipient.get(f"/api/v1/family/received/{share_id}").status_code == 404
-    cleared = post(client, f"/api/v1/family/shares/{share_id}/expiry", {"expires_at": None})
+    # 期限切れの共有の期限をなくす（延長する）には、この共有・この期限のための本人確認が要る。
+    assert post(client, f"/api/v1/family/shares/{share_id}/expiry", {"expires_at": None}).get_json()["error"] \
+        == "step_up_required"
+    cleared = post(client, f"/api/v1/family/shares/{share_id}/expiry",
+                   with_step_up(client, "extend_share", share_id, {"expires_at": None}))
     assert cleared.status_code == 200, cleared.get_json()
     assert cleared.get_json()["share"]["expires_at"] is None
     assert recipient.get(f"/api/v1/family/received/{share_id}").status_code == 200
@@ -907,11 +943,11 @@ def test_key_pending_stops_delivery_until_reencrypted(client, app):
         row.created_at = utcnow() - timedelta(days=2)
         row.expires_at = utcnow() - timedelta(minutes=1)
         db.session.commit()
-    changed = post(recipient, "/api/v1/encryption-keys", {
+    changed = post(recipient, "/api/v1/encryption-keys", with_step_up(recipient, "rotate_receive_key", "", {
         "public_key": b64encode(new_public),
         "replaces": body["encryption_key_id"],
         "acknowledge_key_change": True,
-    })
+    }))
     assert changed.status_code == 200, changed.get_json()
     new_key_id = changed.get_json()["encryption_key_id"]
     with app.app_context():
@@ -1154,7 +1190,7 @@ def test_added_passkey_proof_requires_reauth_and_old_passkey_remains(client, app
     denied = post(fresh, f"/api/v1/auth/passkeys/{logged.get_json()['passkey_id']}/proof/options", {})
     assert denied.status_code == 403
     assert denied.get_json()["error"] == "reauth_required"
-    options = post(client, "/api/v1/auth/passkeys/options", {})
+    options = post(client, "/api/v1/auth/passkeys/options", with_step_up(client, "add_passkey", "", {}))
     assert options.status_code == 200, options.get_json()
     added = SoftPasskey()
     verified = post(client, "/api/v1/auth/passkeys/verify", {

@@ -56,6 +56,11 @@ class BaseConfig:
     COOKIE_SECURE = False
     SESSION_TTL_SECONDS = 12 * 60 * 60
     REAUTH_TTL_SECONDS = 15 * 60
+    # 鍵の解除状態（方式B′）。最後の利用者の操作から15分で切れ、解除から4時間で必ず切れる。
+    KEY_SESSION_IDLE_SECONDS = 15 * 60
+    KEY_SESSION_ABSOLUTE_SECONDS = 4 * 60 * 60
+    # 活動の記録は、この間隔より短い繰り返しを書き込まない（DBの書き込みを減らすため。期限の判定は変わらない）。
+    KEY_SESSION_ACTIVITY_MIN_SECONDS = 30
     CHALLENGE_TTL_SECONDS = 5 * 60
     INVITATION_TTL_SECONDS = 7 * 24 * 60 * 60
     FAMILY_SHARE_MAX_SECONDS = 366 * 24 * 60 * 60

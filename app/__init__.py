@@ -80,6 +80,7 @@ def register_commands(app):
     from app.services.line import line_schedule_command, line_send_command
 
     app.cli.add_command(init_db_command)
+    app.cli.add_command(revoke_login_sessions_command)
     app.cli.add_command(seed_answer_demo_command)
     app.cli.add_command(seed_questions_command)
     app.cli.add_command(line_send_command)
@@ -152,3 +153,31 @@ def init_db_command():
 
     apply_schema_upgrades()
     click.echo("データベースを初期化しました。既存のテーブルとデータは削除していません。")
+
+
+@click.command("revoke-login-sessions")
+@click.option("--yes", is_flag=True, help="全員のログインを解除することを確認した。")
+@with_appcontext
+def revoke_login_sessions_command(yes):
+    """すべてのログインセッションと、鍵の解除状態（鍵片）を失効させる。アカウント・パスキー・データは消さない。
+
+    公開環境を更新するときに使う（docs/deploy/2026-12-pr2-key-session.md）。利用者は、次に開いたときに
+    ログインし直す。行は削除せず、失効の時刻を記録するだけなので、繰り返し実行しても同じ結果になる。
+    """
+    if not yes:
+        raise click.UsageError("すべての利用者のログインを解除します。確認したうえで --yes を付けて実行してください。")
+    from sqlalchemy import update
+
+    from app.models import AuthSession, utcnow
+    from app.services import key_session_service
+    from app.services.support import audit
+
+    now = utcnow()
+    sessions = db.session.execute(
+        update(AuthSession).where(AuthSession.revoked_at.is_(None)).values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    secrets = key_session_service.revoke_all("admin_revoked", now)
+    audit("sessions_revoked_by_admin", "auth_session", None, "success")
+    db.session.commit()
+    click.echo(f"ログインセッション {sessions} 件と、鍵の解除状態 {secrets} 件を失効させました。データは削除していません。")

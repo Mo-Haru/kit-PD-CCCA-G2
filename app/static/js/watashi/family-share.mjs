@@ -1,5 +1,5 @@
 import {
-  api, createFamilyShare, getUnlockState, loadAnswerDocument, unlock, updateFamilyShare,
+  api, createFamilyShare, getUnlockState, loadAnswerDocument, restoreUnlock, unlock, updateFamilyShare,
 } from "./client.mjs";
 import { notify } from "./site-alert.mjs";
 import { entriesFromPayload, fillAnswerList, plaintextForSelection, presentAnswer, shareFingerprint } from "./crypto.mjs";
@@ -10,7 +10,7 @@ const scopeLabel = { all: "全体", chapters: "章", questions: "質問" };
 // 家族への共有を始める画面。ロック解除 → 共有内容の選択 → 家族と期限 → 再確認 → 共有確定、の順に進む。
 // 更新（?update=共有ID）では、相手と期限を変えないので「家族と期限」の手順を省く。
 export function bindFamilyShare(root, client = {
-  api, createFamilyShare, getUnlockState, loadAnswerDocument, unlock, updateFamilyShare,
+  api, createFamilyShare, getUnlockState, loadAnswerDocument, restoreUnlock, unlock, updateFamilyShare,
 }, options = {}) {
   if (!root.querySelector("#family-share-page")) return Promise.resolve();
   const node = id => root.querySelector(`#${id}`);
@@ -405,8 +405,9 @@ export function bindFamilyShare(root, client = {
       }
       node("share-title").textContent = `${updating.recipient_display_name || "家族"} さんへの共有を更新する`;
     }
-    // 開いたらすぐ、パスキーの確認（解除）を始める。取り消したときは、ボタンで続ける。
-    if (!unlocked()) await unlockAnswers();
+    // 別の画面で解除していれば、パスキーの確認なしで鍵を戻して先へ進む。
+    // 解除していなければ、開いた直後にはパスキーの確認を始めない（「回答の暗号化を解除」を押したときに始める）。
+    if (!unlocked() && await client.restoreUnlock?.()) await unlockAnswers();
   });
 }
 

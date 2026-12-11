@@ -1,7 +1,8 @@
 import { notify } from "./site-alert.mjs";
 import { b64urlToBytes, bytesToB64url } from "./bytes.mjs";
 import {
-  api, confirmMigrationAccess, getUnlockState, login, registerTransferredPasskey, unlock, unlockedKeyMaterial,
+  api, confirmMigrationAccess, getUnlockState, login, postWithStepUp, registerTransferredPasskey, unlock,
+  unlockedKeyMaterial,
 } from "./client.mjs";
 import { generateHpkeKeyPair, hpkeAad, hpkeOpen, hpkeSeal } from "./crypto.mjs";
 
@@ -100,7 +101,8 @@ document.querySelector("#unlock-here").addEventListener("click", async () => {
 
 document.querySelector("#source-start").addEventListener("click", async () => {
   try {
-    const started = await api("/api/v1/transfer/start", { method: "POST", body: {} });
+    // 端末移行の開始には、この操作のための本人確認が要る。
+    const started = await postWithStepUp("/api/v1/transfer/start", {});
     sourceId = started.migration.id;
     sessionStorage.setItem(SOURCE_KEY, sourceId);
     document.querySelector("#source-id").textContent = sourceId;
@@ -224,7 +226,8 @@ document.querySelector("#target-finalize").addEventListener("click", async () =>
     return;
   }
   try {
-    await api(`/api/v1/transfer/${migrationId}/finalize`, { method: "POST", body: { confirmed: true } });
+    // 完了（古いパスキーの無効化）には、この移行の完了のための本人確認（新しいパスキー）が要る。
+    await postWithStepUp(`/api/v1/transfer/${migrationId}/finalize`, { confirmed: true });
     sessionStorage.removeItem("wn-transfer-token");
     decryptConfirmed = false;
     show("移行を完了しました。古いパスキーは無効です。");

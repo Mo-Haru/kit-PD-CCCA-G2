@@ -9,7 +9,9 @@ from app.extensions import db
 from app.models import QrShare, User, utcnow
 from app.services.support import b64encode, client_key
 from config import TestingConfig
-from tests.test_protection import connect_pair, hpke_keypair, post, qr_body, register, share_payload, stamp
+from tests.test_protection import (
+    connect_pair, hpke_keypair, post, qr_body, register, share_payload, stamp, with_step_up,
+)
 
 DAY = 24 * 60 * 60
 
@@ -233,10 +235,14 @@ def test_reviving_an_expired_share_needs_a_free_slot(app, client):
         family_revived = post(client, f"/api/v1/family/shares/{family_id}/expiry", body)
         assert family_revived.status_code == 409, body
     # 有効なままの共有の期限変更は、上限に関係なくできる。
-    assert post(client, f"/api/v1/qr-shares/{ids[1]}/expiry", {"expected_version": 1, "expires_at": later}).status_code == 200
+    # （期限の延長には、このQR・この期限のための本人確認が要る。）
+    assert post(client, f"/api/v1/qr-shares/{ids[1]}/expiry", with_step_up(
+        client, "extend_share", ids[1], {"expected_version": 1, "expires_at": later})).status_code == 200
     # 枠が空けば延長でき、作成回数には数えない。
     limits(app, share_create=(0, DAY))
     assert post(client, f"/api/v1/qr-shares/{ids[2]}/stop").status_code == 200
-    assert post(client, f"/api/v1/qr-shares/{ids[0]}/expiry", {"expected_version": 1, "expires_at": later}).status_code == 200
+    assert post(client, f"/api/v1/qr-shares/{ids[0]}/expiry", with_step_up(
+        client, "extend_share", ids[0], {"expected_version": 1, "expires_at": later})).status_code == 200
     assert post(client, f"/api/v1/qr-shares/{ids[3]}/stop").status_code == 200
-    assert post(client, f"/api/v1/family/shares/{family_id}/expiry", {"expires_at": None}).status_code == 200
+    assert post(client, f"/api/v1/family/shares/{family_id}/expiry",
+                with_step_up(client, "extend_share", family_id, {"expires_at": None})).status_code == 200

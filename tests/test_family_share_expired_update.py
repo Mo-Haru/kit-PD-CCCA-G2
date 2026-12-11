@@ -6,7 +6,7 @@ from app.extensions import db
 from app.models import FamilyShare, UserDataKey, utcnow
 from app.services import family_service
 from tests.test_protection import (
-    b64encode, connect_pair, hpke_keypair, hpke_seal, opaque_copy, post, register, share_payload,
+    b64encode, connect_pair, hpke_keypair, hpke_seal, opaque_copy, post, register, share_payload, with_step_up,
 )
 
 
@@ -67,7 +67,9 @@ def test_a_share_expiring_after_the_check_is_still_refused(app, client, monkeypa
 def test_extending_the_expiry_makes_the_share_updatable_again(app, client):
     recipient, share_id, body = expired_share(app, client)
     later = (utcnow() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    assert post(client, f"/api/v1/family/shares/{share_id}/expiry", {"expires_at": later}).status_code == 200
+    # 期限の延長には、この共有・この期限のための本人確認が要る。
+    assert post(client, f"/api/v1/family/shares/{share_id}/expiry",
+                with_step_up(client, "extend_share", share_id, {"expires_at": later})).status_code == 200
     updated = post(client, f"/api/v1/family/shares/{share_id}/update", body)
     assert updated.status_code == 200, updated.get_json()
     assert version_of(app, share_id) == 2

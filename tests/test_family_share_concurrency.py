@@ -111,7 +111,8 @@ def test_update_committed_before_stop_is_still_stopped(tmp_path, monkeypatch):
     owner, owner_body, recipient, recipient_body, public, share_id = shared(app, "key_pending")
     body = update_body(app, owner_body, recipient_body, public, share_id)
     # 停止が共有を読んだ後で止め、その間に更新を確定させる。
-    reached, resume = paused_call(monkeypatch, "require_reauth")
+    # 停止の要求を、鍵の解除状態を確かめるところで止める（以前の require_reauth と同じ位置）。
+    reached, resume = paused_call(monkeypatch, "require_unlocked")
     thread, box = in_thread(lambda: post(session_client(app, owner), f"/api/v1/family/shares/{share_id}/stop"))
     assert reached.wait(30)
     monkeypatch.undo()

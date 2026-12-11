@@ -8,13 +8,14 @@ const ENDPOINT = "/api/v1/diagnostics/client-events";
 export const MAX_EVENTS_PER_PAGE = 20;
 
 const ALLOWED = {
-  event: ["webauthn", "uncaught_error", "unhandled_rejection"],
-  stage: ["register", "login", "unlock", "add_passkey", "prove_passkey", "transfer_passkey", "page"],
+  event: ["webauthn", "uncaught_error", "unhandled_rejection", "vault"],
+  stage: ["register", "login", "unlock", "add_passkey", "prove_passkey", "transfer_passkey", "page", "step_up",
+    "persist", "restore"],
   outcome: [
     "success",
     "NotAllowedError", "AbortError", "InvalidStateError", "SecurityError", "NotSupportedError",
     "ConstraintError", "UnknownError", "OperationError", "TypeError", "DataError", "NetworkError",
-    "prf_missing", "unwrap_failed", "busy", "superseded", "api_error", "error",
+    "prf_missing", "unwrap_failed", "busy", "superseded", "api_error", "error", "unavailable",
   ],
   page: [
     "home", "answers", "answers_demo", "note", "sharing", "sharing_new", "family", "family_share",

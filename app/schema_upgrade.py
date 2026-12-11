@@ -361,6 +361,13 @@ def _add_rate_limit_denied_count() -> None:
         db.session.commit()
 
 
+def _create_key_sessions() -> None:
+    """鍵の解除状態（方式B′）のサーバー側の鍵片の表を足す。既存の表には触れない。"""
+    from app.models import KeySession
+
+    KeySession.__table__.create(bind=db.engine, checkfirst=True)
+
+
 STEPS = (
     ("20261015_protection_tables", _create_protection_tables),
     ("20261015_migration_decrypt_confirmed", _add_migration_decrypt_confirmed),
@@ -372,6 +379,7 @@ STEPS = (
     ("20261029_long_qr", _replace_unlimited_qr_with_long),
     ("20261029_family_invite_confirmation", _add_invitation_confirmation),
     ("20261030_rate_limit_denied_count", _add_rate_limit_denied_count),
+    ("20261211_key_sessions", _create_key_sessions),
 )
 
 

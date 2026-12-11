@@ -400,3 +400,51 @@ export async function detectPrf() {
 export function canRegister(prf) {
   return prf.supported === true;
 }
+
+// ---- 鍵の解除状態を画面の間で保つ（方式B′） --------------------------------------
+// 保管用鍵と受信用秘密鍵（payload）を、
+//   内側: 端末で作った取り出し不可の AES-256-GCM 鍵（deviceKey、IndexedDB に置く）
+//   外側: サーバーの鍵片（serverSecret、32バイト。ログインセッションの間だけサーバーが返す）
+// の2回、AES-256-GCM で暗号化する。どちらか一方だけでは開けない。新しい暗号方式は使わない。
+// AAD に利用者・解除状態のID・データ鍵IDを入れ、別の利用者や別の解除状態の暗号文を取り違えて開かない。
+
+export function keySessionAad(layer, { userId, keySessionId, dataKeyId }) {
+  return text.encode(`acp/key-session/v1|${layer}|${userId}|${keySessionId}|${dataKeyId}`);
+}
+
+export async function createDeviceKey() {
+  // extractable: false。JavaScript から生の鍵を取り出せない（ディスク上の解析までは防げない）。
+  return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+async function serverLayerKey(serverSecret) {
+  if (!(serverSecret instanceof Uint8Array) || serverSecret.length !== 32) {
+    throw new Error("解除状態の鍵片の形式が正しくありません。");
+  }
+  return crypto.subtle.importKey("raw", serverSecret, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+export async function sealSessionVault({ payload, deviceKey, serverSecret, userId, keySessionId, dataKeyId }) {
+  const ids = { userId, keySessionId, dataKeyId };
+  const innerNonce = randomBytes(12);
+  const outerNonce = randomBytes(12);
+  const inner = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: innerNonce, additionalData: keySessionAad("device", ids) }, deviceKey, payload,
+  ));
+  const outer = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: outerNonce, additionalData: keySessionAad("server", ids) },
+    await serverLayerKey(serverSecret), inner,
+  ));
+  return { innerNonce, outerNonce, ciphertext: outer };
+}
+
+export async function openSessionVault({ ciphertext, innerNonce, outerNonce, deviceKey, serverSecret, userId, keySessionId, dataKeyId }) {
+  const ids = { userId, keySessionId, dataKeyId };
+  const inner = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: outerNonce, additionalData: keySessionAad("server", ids) },
+    await serverLayerKey(serverSecret), ciphertext,
+  );
+  return new Uint8Array(await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: innerNonce, additionalData: keySessionAad("device", ids) }, deviceKey, inner,
+  ));
+}

@@ -157,10 +157,12 @@ async function rotateReceiveKey(user) {
     const bundle = { v: 1, receive: { publicKey: bytes.bytesToB64url(pair.publicKey), privateKey: bytes.bytesToB64url(pair.privateKey) } };
     const packed = await crypto.encryptBundle({ storageKey: material.storageKey, dataKeyId: material.dataKeyId,
       revision: options.key_bundle.revision + 1, plaintext: new TextEncoder().encode(JSON.stringify(bundle)) });
-    const result = await client.api("/api/v1/encryption-keys", { method: "POST", body: {
+    // 鍵の更新には、この操作のための本人確認が要る（postWithStepUp が仮想認証器で確認して送り直す）。
+    // 更新すると、サーバーはこのアカウントの解除状態をすべて消す（次に鍵を使うときは、もう一度解除する）。
+    const result = await client.postWithStepUp("/api/v1/encryption-keys", {
       public_key: bytes.bytesToB64url(pair.publicKey), replaces: current.id, acknowledge_key_change: true,
       key_bundle: { nonce: bytes.bytesToB64url(packed.nonce), ciphertext: bytes.bytesToB64url(packed.ciphertext), crypto_version: 1 },
-    } });
+    });
     return { old: current.id, fresh: result.encryption_key_id };
   });
 }

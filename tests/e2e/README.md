@@ -55,3 +55,21 @@ E2E_DB_FILE=/tmp/integration.db node tests/e2e/integration.js /tmp/integration-o
 ```
 
 `E2E_DB_FILE` を付けると、DBファイルに自由記述の回答の平文がないことも確かめます。
+
+# 鍵の解除状態（方式B′）の E2E
+
+`key_session.js` は、パスキーの確認（`navigator.credentials`）の回数を数えながら、次を試します（17件、1分ほど）。
+
+1. ログインと解除の2回だけで、ノート・家族・共有・共有の作成・回答の画面を移っても、パスキーの確認が0回であること
+2. IndexedDB に置くのは、取り出し不可の端末鍵と二重に暗号化したものだけで、生の鍵がないこと
+3. 自動の確認では無操作の時間が延びず、利用者のクリックでだけ延びること
+4. 無操作15分でロックし、表示していた回答を消すこと。ロック後は、ログインし直さずにパスキーで解除できること
+5. 解除から4時間でロックすること
+6. 別のタブでのログアウトが、このタブにも反映されること
+7. アカウントを切り替えたとき、前のアカウントの鍵が使われないこと
+
+時刻を進める代わりに、E2E 用のDBの時刻を書き換えるので、`E2E_DB_FILE` が必要です（`E2E_PYTHON` でDBを書き換える Python を指定できる。既定は `python3`）。
+
+```sh
+E2E_DB_FILE=/tmp/integration.db node tests/e2e/key_session.js /tmp/key-session-out
+```

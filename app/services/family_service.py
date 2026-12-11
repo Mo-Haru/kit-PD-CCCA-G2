@@ -35,8 +35,8 @@ from app.services.support import (
     iso,
     load_login,
     parse_iso,
-    require_reauth,
 )
+from app.services.key_session_service import require_unlocked
 
 OPEN_FIELDS = {"kind"}
 # 紛らわしい 0/O、1/I/L を除いた31文字。8文字で約39ビット。
@@ -100,8 +100,8 @@ def _expire_invitation(row: FamilyInvitation) -> None:
 def create_invitation(body: dict) -> dict:
     from app.services.support import enforce_rate
     enforce_rate("invite")
-    user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    # 招待リンクの作成は、ログインだけでできる（家族の登録には、最終承認での本人確認が要る）。
+    user, _session_row, _passkey = load_login()
     # メール招待は相手のアドレスを知る必要があり、照合値もサーバーに残るため受け付けない。
     if body.get("kind") != "open":
         fail("invalid_invitation", 400, "招待の種類が正しくありません。", actor_id=user.id)
@@ -321,12 +321,14 @@ def _count_failure(row: FamilyInvitation, user_id: str) -> None:
 
 def confirm_invitation(invitation_id: str, body: dict) -> dict:
     """招待した人が、申請した家族から受け取った確認コードで承認する。"""
-    expect_fields(body, {"code"})
-    user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    expect_fields(body, {"code", "step_up"})
+    user, session_row, passkey = load_login()
     row = db.session.get(FamilyInvitation, invitation_id)
     if row is None or row.sender_user_id != user.id:
         fail("not_found", 404, "招待が見つかりません。", actor_id=user.id)
+    # 家族の最終承認には、この招待・この確認コードのための新しい本人確認が要る。
+    from app.services.auth_service import require_step_up
+    require_step_up(body, "confirm_family", invitation_id, user, session_row, passkey)
     code = _normalize_code(body.get("code"))
     if code is not None:
         # 一致の確認も更新の条件に入れる。読んだ時点の値と比べると、再発行後の古いコードで承認できてしまう。
@@ -340,9 +342,11 @@ def confirm_invitation_link(body: dict) -> dict:
     """招待した人が、申請した家族から受け取った確認リンクを開いて承認する。"""
     from app.services.support import enforce_rate
     enforce_rate("invite")
-    expect_fields(body, {"token"})
-    user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    expect_fields(body, {"token", "step_up"})
+    user, session_row, passkey = load_login()
+    # 家族の最終承認には、この確認リンクのための新しい本人確認が要る。
+    from app.services.auth_service import require_step_up
+    require_step_up(body, "confirm_family", "link", user, session_row, passkey)
     try:
         raw = b64decode(body.get("token"), exact=32)
     except Exception:
@@ -466,6 +470,13 @@ def _require_confirmed(body: dict) -> None:
         fail("confirmation_required", 400, "共有内容を確認してから確定してください。")
 
 
+def expiry_extends(current, new) -> bool:
+    """期限の変更が、見られる期間を広げるか。期限なし（None）は最も長い。短くする・同じは広げない。"""
+    if new is None:
+        return current is not None
+    return current is not None and new > current
+
+
 def _parse_expiry(value, created):
     if value is None:
         return None
@@ -477,7 +488,7 @@ def _parse_expiry(value, created):
 
 def create_share(body: dict) -> dict:
     user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    require_unlocked(session_row)
     expect_fields(body, SHARE_FIELDS)
     _require_confirmed(body)
     admit_new_share(user.id)
@@ -530,7 +541,7 @@ def create_share(body: dict) -> dict:
 
 def update_share(share_id: str, body: dict) -> dict:
     user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    require_unlocked(session_row)
     expect_fields(body, UPDATE_FIELDS)
     _require_confirmed(body)
     share = db.session.get(FamilyShare, share_id)
@@ -599,9 +610,9 @@ def update_share(share_id: str, body: dict) -> dict:
 
 
 def change_expiry(share_id: str, body: dict) -> dict:
-    user, session_row, _passkey = load_login()
-    require_reauth(session_row)
-    expect_fields(body, {"expires_at"})
+    user, session_row, passkey = load_login()
+    require_unlocked(session_row)
+    expect_fields(body, {"expires_at", "step_up"})
     share = db.session.get(FamilyShare, share_id)
     if share is None or share.owner_user_id != user.id:
         fail("not_found", 404, "共有が見つかりません。", actor_id=user.id)
@@ -609,6 +620,10 @@ def change_expiry(share_id: str, body: dict) -> dict:
         fail("share_stopped", 409, "停止した共有の期限は変更できません。", actor_id=user.id)
     expires = _parse_expiry(body.get("expires_at"), share.created_at)
     require_capacity_to_revive(user.id, share.expires_at, expires)
+    if expiry_extends(share.expires_at, expires):
+        # 期限の延長（期限をなくすことを含む）は、見られる期間を広げるので、この共有・この期限のための本人確認が要る。
+        from app.services.auth_service import require_step_up
+        require_step_up(body, "extend_share", share.id, user, session_row, passkey)
     share.expires_at = expires
     audit("share_expiry_changed", "family_share", share.id, "success", actor_id=user.id)
     db.session.commit()
@@ -617,7 +632,7 @@ def change_expiry(share_id: str, body: dict) -> dict:
 
 def stop_share(share_id: str) -> dict:
     user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    require_unlocked(session_row)
     share = db.session.get(FamilyShare, share_id)
     if share is None or share.owner_user_id != user.id:
         fail("not_found", 404, "共有が見つかりません。", actor_id=user.id)

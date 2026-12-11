@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import json
 import secrets
 import uuid
 from datetime import timedelta
@@ -56,9 +58,10 @@ from app.services.support import (
     iso,
     load_login,
     mark_reauth,
-    require_reauth,
     touch_flow,
 )
+from app.services import key_session_service
+from app.services.key_session_service import require_unlocked
 
 ALLOWED_TRANSPORTS = {"usb", "nfc", "ble", "smart-card", "internal", "cable", "hybrid"}
 
@@ -105,9 +108,9 @@ def _new_challenge(purpose: str, flow_hash: bytes, options: dict, user_id: str |
     db.session.commit()
 
 
-def _start_challenge(purpose: str, user_id: str | None, extra: dict, prf_input: bytes,
+def _start_challenge(purpose: str, user_id: str | None, extra: dict, prf_input: bytes | None,
                      registration: bool, allow_ids: list[bytes] | None = None,
-                     session_id: str | None = None) -> ActionResult:
+                     session_id: str | None = None, private: dict | None = None) -> ActionResult:
     enforce_rate("auth_options")
     rp_id, rp_name, _origin = _rp()
     challenge = secrets.token_bytes(32)
@@ -138,12 +141,17 @@ def _start_challenge(purpose: str, user_id: str | None, extra: dict, prf_input: 
     public_key = _public_key(options, prf_input)
     stored = dict(extra)
     stored["challenge_b64"] = b64encode(challenge)
-    stored["prf_input"] = b64encode(prf_input)
+    if prf_input is not None:
+        stored["prf_input"] = b64encode(prf_input)
     if session_id is not None:
         # ログイン後の手続きは、始めたログインセッションに結び付ける。応答（body）には載せない。
         stored["session_id"] = session_id
+    # 操作専用の再認証の対象など、サーバーだけが持つ値。応答には載せない。
+    stored.update(private or {})
     _new_challenge(purpose, flow_hash, stored, user_id)
-    body = {"public_key": public_key, "prf_input": b64encode(prf_input)}
+    body = {"public_key": public_key}
+    if prf_input is not None:
+        body["prf_input"] = b64encode(prf_input)
     body.update({key: value for key, value in extra.items() if key != "challenge_b64"})
     return ActionResult(body, flow_cookie=flow_cookie)
 
@@ -301,6 +309,8 @@ def finish_registration(body: dict) -> ActionResult:
     public_key = b64decode(body.get("encryption_public_key"), exact=32)
     handle = b64decode(stored["user_handle"], exact=32)
     now = utcnow()
+    # このブラウザで前にログインしていたセッションは、別のアカウントのものでも失効させる（鍵片も消す）。
+    key_session_service.revoke_cookie_session("relogin", now)
     user = User(webauthn_user_handle=handle, display_name=stored["display_name"], status="active")
     db.session.add(user)
     db.session.flush()
@@ -319,6 +329,8 @@ def finish_registration(body: dict) -> ActionResult:
     ))
     session_row, token = _issue_session(user, passkey, now)
     mark_reauth(session_row, now)
+    # 登録した端末は保管用鍵を持っているので、そのまま解除状態にする。
+    key_session = key_session_service.issue(user.id, session_row, passkey.id, data_key.id, now)
     audit("auth_register", "user", user.id, "success", actor_id=user.id)
     commit_or_conflict("アカウントを作成できませんでした。最初からやり直してください。")
     return ActionResult({
@@ -327,6 +339,7 @@ def finish_registration(body: dict) -> ActionResult:
         "passkey_id": passkey.id,
         "data_key_id": data_key.id,
         "encryption_key_id": enc.id,
+        "key_session": key_session,
     }, session_token=token)
 
 
@@ -435,6 +448,8 @@ def finish_login(body: dict) -> ActionResult:
     # ライブラリが同期パスキーのsign count 0を受理した場合はその値を保存する。ここで0を拒否しない。
     passkey.sign_count = int(verified.new_sign_count)
     passkey.last_used_at = utcnow()
+    # このブラウザで前にログインしていたセッション（別のアカウントのものも）は失効させ、鍵片も消す。
+    key_session_service.revoke_cookie_session("relogin")
     session_row, token = _issue_session(user, passkey, utcnow())
     audit("auth_login", "user", user.id, "success", actor_id=user.id)
     db.session.commit()
@@ -452,7 +467,9 @@ def finish_login(body: dict) -> ActionResult:
 
 def logout() -> ActionResult:
     user, session_row, _passkey = load_login()
-    session_row.revoked_at = utcnow()
+    now = utcnow()
+    session_row.revoked_at = now
+    key_session_service.revoke_for_session(session_row.id, "logout", now)
     audit("auth_logout", "auth_session", session_row.id, "success", actor_id=user.id)
     db.session.commit()
     return ActionResult({"ok": True}, clear_session=True)
@@ -473,10 +490,13 @@ def session_state() -> dict:
         "display_name": user.display_name,
         "passkey_id": passkey.id,
         "reauthenticated": reauth,
+        # 鍵を解除している（有効な鍵片がある）か。
+        "unlocked": key_session_service.unlocked_state(session_row),
     }
 
 
 def require_reauth_state(session_row: AuthSession) -> bool:
+    from app.services.support import require_reauth
     try:
         require_reauth(session_row)
     except Exception:
@@ -509,7 +529,8 @@ def finish_unlock(body: dict) -> ActionResult:
     credential = _credential(body)
     challenge = consume_challenge("reauthenticate", credential=credential, user_id=user.id,
                                   session_id=session_row.id)
-    if challenge.request_options.get("passkey_id") != passkey.id:
+    # 操作専用の再認証のチャレンジでは、鍵の解除はできない（逆も同じ。require_step_up を参照）。
+    if challenge.request_options.get("passkey_id") != passkey.id or "step_up" in challenge.request_options:
         fail("webauthn_invalid", 400, "パスキーの検証に失敗しました。")
     _user_handle_matches(credential, user)
     verified = _verify_assertion(credential, challenge.challenge, passkey.public_key, passkey.sign_count)
@@ -518,9 +539,14 @@ def finish_unlock(body: dict) -> ActionResult:
     passkey.sign_count = int(verified.new_sign_count)
     passkey.last_used_at = utcnow()
     mark_reauth(session_row)
+    wrapped = _envelope_for(passkey)
+    if wrapped is None:
+        fail("key_unavailable", 409, "このパスキーで解除できる鍵が見つかりません。",
+             action="auth_unlock", target_type="passkey", target_id=passkey.id, actor_id=user.id)
+    key_session = key_session_service.issue(user.id, session_row, passkey.id, wrapped.data_key_id)
     audit("auth_unlock", "passkey", passkey.id, "success", actor_id=user.id)
     db.session.commit()
-    return ActionResult({"ok": True, "passkey_id": passkey.id})
+    return ActionResult({"ok": True, "passkey_id": passkey.id, "key_session": key_session})
 
 
 def list_passkeys() -> dict:
@@ -576,9 +602,11 @@ def _usable_passkeys(user_id: str):
     )
 
 
-def begin_add_passkey() -> ActionResult:
-    user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+def begin_add_passkey(body: dict) -> ActionResult:
+    expect_fields(body, {"step_up"})
+    user, session_row, current = load_login()
+    require_unlocked(session_row)
+    require_step_up(body, "add_passkey", "", user, session_row, current)
     data_key = _current_data_key(user.id)
     existing = db.session.query(PasskeyCredential).filter_by(user_id=user.id, revoked_at=None).all()
     prf_input = secrets.token_bytes(32)
@@ -594,7 +622,8 @@ def finish_add_passkey(body: dict) -> ActionResult:
     enforce_rate("auth_verify")
     expect_fields(body, {"credential", "envelope", "label"})
     user, session_row, _current = load_login()
-    require_reauth(session_row)
+    # 追加の手続きは、操作専用の再認証のあとに作ったチャレンジ（このログインセッションに結び付け）でだけ進む。
+    require_unlocked(session_row)
     credential = _credential(body)
     challenge = consume_challenge("add_passkey", credential=credential, user_id=user.id,
                                   session_id=session_row.id)
@@ -617,7 +646,8 @@ def finish_add_passkey(body: dict) -> ActionResult:
 
 def begin_passkey_proof(passkey_id: str) -> ActionResult:
     user, session_row, _current = load_login()
-    require_reauth(session_row)
+    # 確認は、追加したパスキー自身での認証（その操作のための新しい認証）で行う。
+    require_unlocked(session_row)
     passkey = db.session.get(PasskeyCredential, passkey_id)
     if passkey is None or passkey.user_id != user.id or passkey.revoked_at is not None:
         fail("not_found", 404, "パスキーが見つかりません。", actor_id=user.id)
@@ -636,7 +666,7 @@ def finish_passkey_proof(passkey_id: str, body: dict) -> dict:
     enforce_rate("auth_verify")
     expect_fields(body, {"credential"})
     user, session_row, _current = load_login()
-    require_reauth(session_row)
+    require_unlocked(session_row)
     passkey = db.session.get(PasskeyCredential, passkey_id)
     if passkey is None or passkey.user_id != user.id or passkey.revoked_at is not None:
         fail("not_found", 404, "パスキーが見つかりません。", actor_id=user.id)
@@ -658,9 +688,8 @@ def finish_passkey_proof(passkey_id: str, body: dict) -> dict:
 
 
 def disable_passkey(passkey_id: str, body: dict) -> ActionResult:
-    expect_fields(body, {"confirm_last"})
+    expect_fields(body, {"confirm_last", "step_up"})
     user, session_row, current = load_login()
-    require_reauth(session_row)
     passkey = db.session.get(PasskeyCredential, passkey_id)
     if passkey is None or passkey.user_id != user.id or passkey.revoked_at is not None:
         fail("not_found", 404, "パスキーが見つかりません。", actor_id=user.id)
@@ -668,8 +697,13 @@ def disable_passkey(passkey_id: str, body: dict) -> ActionResult:
     if passkey.proven_at is not None and usable <= 1 and body.get("confirm_last") is not True:
         fail("last_passkey", 409, "最後のパスキーです。無効化すると過去のデータを復号できません。確認が必要です。",
              action="passkey_disable", target_type="passkey", target_id=passkey.id, actor_id=user.id)
+    # 確認済みのパスキーの無効化には、この操作のための新しい本人確認が要る。
+    # 確認待ちのパスキー（追加の取り消し）は、ログインに使えないので、本人確認なしで無効化できる。
+    if passkey.proven_at is not None:
+        require_step_up(body, "disable_passkey", passkey.id, user, session_row, current)
     now = utcnow()
     passkey.revoked_at = now
+    key_session_service.revoke_for_passkey(passkey.id, "passkey_disabled", now)
     db.session.execute(
         update(AuthSession).where(
             AuthSession.passkey_id == passkey.id, AuthSession.revoked_at.is_(None),
@@ -678,6 +712,87 @@ def disable_passkey(passkey_id: str, body: dict) -> ActionResult:
     audit("passkey_disabled", "passkey", passkey.id, "success", actor_id=user.id)
     db.session.commit()
     return ActionResult({"ok": True}, clear_session=current.id == passkey.id)
+
+
+# ---- 操作専用の再認証（step-up） -------------------------------------------------
+# 重要な操作の直前に、その操作だけのためにパスキーで本人確認する。「何分以内に認証したか」では判断しない。
+# チャレンジには、操作の種類・対象・送信内容（step_up を除く本文）のハッシュ・ログインセッション・
+# パスキーを結び付け、操作の要求そのものに入った応答で、1回だけ消費して確かめる。
+
+STEP_UP_OPERATIONS = {
+    "add_passkey",          # パスキーの追加（確認済みのパスキーで）
+    "disable_passkey",      # 確認済みのパスキーの無効化
+    "rotate_receive_key",   # 受信用鍵の更新
+    "transfer_start",       # 端末移行の開始（移行元）
+    "transfer_finalize",    # 端末移行の完了（移行先）
+    "confirm_family",       # 家族の招待の最終承認（確認コード・確認リンク）
+    "extend_share",         # 共有の期限の延長
+}
+STEP_UP_MAX_PARAMS = 16 * 1024
+
+
+def _params_hash(params: dict) -> str:
+    try:
+        encoded = json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise ApiError("invalid_step_up", 400, "本人確認の対象が正しくありません。")
+    if len(encoded) > STEP_UP_MAX_PARAMS:
+        raise ApiError("too_large", 413, "送信データが大きすぎます。")
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def begin_step_up(body: dict) -> ActionResult:
+    """操作専用の再認証を始める。params は、そのあと送る操作の本文（step_up を除く）と同じもの。"""
+    expect_fields(body, {"operation", "target", "params"})
+    operation = body.get("operation")
+    target = body.get("target", "")
+    params = body.get("params", {})
+    if operation not in STEP_UP_OPERATIONS or not isinstance(target, str) or len(target) > 200 \
+            or not isinstance(params, dict):
+        raise ApiError("invalid_step_up", 400, "本人確認の対象が正しくありません。")
+    user, session_row, passkey = load_login()
+    bound = {"operation": operation, "target": target, "params_hash": _params_hash(params)}
+    # PRFは使わない（鍵は解かない）。いまのログインのパスキーだけを許す。
+    return _start_challenge(
+        "reauthenticate", user.id, {"passkey_id": passkey.id}, None, False, [passkey.credential_id],
+        session_id=session_row.id, private={"step_up": bound},
+    )
+
+
+def require_step_up(body: dict, operation: str, target: str, user: User, session_row: AuthSession,
+                    passkey: PasskeyCredential) -> None:
+    """操作の本文に入った step_up（パスキーの応答）を、この操作・対象・内容のためのものとして確かめる。
+
+    無いときは403 step_up_required（details に operation と target）。ブラウザはそれを見て本人確認し、
+    同じ本文に step_up を付けて送り直す。確かめたチャレンジは1回だけ消費する（失敗した操作でも戻らない）。
+    """
+    step = body.get("step_up")
+    if step is None:
+        raise ApiError("step_up_required", 403, "この操作には、パスキーでの本人確認が必要です。",
+                       {"operation": operation, "target": target})
+    if not isinstance(step, dict):
+        fail("invalid_step_up", 400, "本人確認の形式が正しくありません。", actor_id=user.id)
+    expect_fields(step, {"credential"})
+    enforce_rate("auth_verify")
+    credential = _credential(step)
+    challenge = consume_challenge("reauthenticate", credential=credential, user_id=user.id,
+                                  session_id=session_row.id)
+    bound = challenge.request_options.get("step_up")
+    params = {key: value for key, value in body.items() if key != "step_up"}
+    if (not isinstance(bound, dict) or bound.get("operation") != operation or bound.get("target") != target
+            or not isinstance(bound.get("params_hash"), str)
+            or not hmac.compare_digest(bound["params_hash"], _params_hash(params))
+            or challenge.request_options.get("passkey_id") != passkey.id):
+        fail("step_up_mismatch", 403, "本人確認が、この操作のためのものではありません。もう一度お試しください。",
+             action="step_up", target_type="operation", target_id=operation, actor_id=user.id)
+    _user_handle_matches(credential, user)
+    verified = _verify_assertion(credential, challenge.challenge, passkey.public_key, passkey.sign_count)
+    if not _same_bytes(verified.credential_id, passkey.credential_id):
+        fail("webauthn_invalid", 400, "パスキーの検証に失敗しました。", actor_id=user.id)
+    passkey.sign_count = int(verified.new_sign_count)
+    passkey.last_used_at = utcnow()
+    audit("step_up", "operation", operation, "success", actor_id=user.id)
+    db.session.commit()
 
 
 def _active_receive_key(user_id: str) -> UserEncryptionKey | None:
@@ -691,18 +806,20 @@ def _active_receive_key(user_id: str) -> UserEncryptionKey | None:
 
 def register_encryption_key(body: dict) -> ActionResult:
     allowed = {"public_key", "replaces", "acknowledge_key_change", "key_bundle"}
-    expect_fields(body, allowed)
-    user, session_row, _passkey = load_login()
-    require_reauth(session_row)
+    expect_fields(body, allowed | {"step_up"})
+    user, session_row, session_passkey = load_login()
     public_key = b64decode(body.get("public_key"), exact=32)
     current = _active_receive_key(user.id)
-    now = utcnow()
     if current is not None:
         if body.get("replaces") != current.id or body.get("acknowledge_key_change") is not True:
             fail("key_confirmation_required", 409,
                  "受信用の公開鍵を置き換えるには、現在の鍵IDを確認して明示してください。",
                  action="encryption_key_rotate", target_type="encryption_key", target_id=current.id,
                  actor_id=user.id)
+    # 鍵の更新には、この操作（この公開鍵への置き換え）のための新しい本人確認が要る。
+    require_step_up(body, "rotate_receive_key", "", user, session_row, session_passkey)
+    now = utcnow()
+    if current is not None:
         current.status = "retired"
         current.retired_at = now
         db.session.execute(
@@ -722,6 +839,8 @@ def register_encryption_key(body: dict) -> ActionResult:
             user_id=user.id, data_key_id=data_key.id, revision=revision,
             ciphertext=ciphertext, nonce=nonce, crypto_version=CRYPTO_VERSION,
         ))
+    # 鍵束（受信用秘密鍵）が変わるので、どの端末に保存された解除状態も使えなくする。もう一度解除してもらう。
+    key_session_service.revoke_for_user(user.id, "key_rotated", now)
     audit("encryption_key_registered", "encryption_key", row.id, "success", actor_id=user.id)
     commit_or_conflict()
     return ActionResult({"encryption_key_id": row.id, "replaced": None if current is None else current.id})

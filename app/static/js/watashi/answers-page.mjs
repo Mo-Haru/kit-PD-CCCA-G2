@@ -220,7 +220,8 @@ export function bindAnswersPage(root, api = client) {
       show("ログインすると、回答を暗号化して保存できます。");
       return;
     }
-    if (api.getUnlockState().unlocked) {
+    // 別の画面で解除していれば（15分の無操作・4時間の期限の内）、パスキーの確認なしで鍵を戻して読み込む。
+    if (api.getUnlockState().unlocked || await api.restoreUnlock?.()) {
       await load();
       return;
     }

@@ -148,7 +148,7 @@ pytest は Node.js も使います。`tests/browser_crypto.mjs` と `tests/page_
 | --- | --- |
 | http://localhost:5000/ | 「意思の記録」と、回答・共有・認証・家族・移行へのリンクが見える |
 | http://localhost:5000/hello | 本文が `Hello, World!` |
-| http://localhost:5000/answers | 人生会議（ACP）の質問21問と自由記述。開くとパスキーで解除し、回答を端末内で暗号化して保存できる（先に `seed-questions` が必要） |
+| http://localhost:5000/answers | 人生会議（ACP）の質問21問と自由記述。「回答の暗号化を解除」でパスキーで解除し（ほかの画面で解除済みなら不要）、回答を端末内で暗号化して保存できる（先に `seed-questions` が必要） |
 | http://localhost:5000/note | わたしノート。回答の進み具合（%）と、質問ごとの答え・回答日。「書き直す」で回答の画面のその質問を開く |
 | http://localhost:5000/answers/demo | ダミー質問6問。パスキーで解錠し、暗号化保存・再読み込み・共有を試せる |
 | http://localhost:5000/sharing | 発行済みの共有の一覧。「共有を開始」から `/sharing/new` へ進み、鍵の解除 → 内容 → 種類と期限 → 再確認 → 確定の順でリンクとQRコードを作れる。共有内容のモーダルから停止できる |
