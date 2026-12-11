@@ -236,23 +236,105 @@ let lastActivitySent = 0;
 let timer = null;
 let warned = false;
 
+// ブラウザのライフサイクルの管理（タイマー、操作の監視、タブ間の通知、画面の復帰の確認、ロック後の表示の消去）と、
+// IndexedDB への保存は別に判断する。IndexedDB が使えないブラウザでも、メモリの鍵には無操作15分・4時間の
+// ロック、タブ間の通知、画面の復帰の確認が働く（保存しないので、画面を移ると、もう一度解除が要る）。
 const runtime = browserRuntime();
-let store = runtime ? createIdbStore(globalThis.indexedDB) : unavailableStore;
+let store = serialized(runtime && globalThis.indexedDB ? createIdbStore(globalThis.indexedDB) : unavailableStore);
 
 // 試験用：保存先を差し替える（Node には IndexedDB がないため）。画面のコードからは使わない。
 export function setVaultStoreForTest(next) {
-  store = next || unavailableStore;
+  store = serialized(next || unavailableStore);
 }
 
-// 実際のブラウザの http(s) のページだけで、保存・タブ間の通知・タイマー・操作の監視を使う。
+// 実際のブラウザの http(s) のページだけで、ライフサイクルの管理を使う。
 // Node 上の試験（location を一部だけ模した環境）では使わない。
 function browserRuntime() {
   const win = globalThis.window;
   if (!win || typeof win.addEventListener !== "function" || typeof globalThis.document?.addEventListener !== "function") {
     return null;
   }
-  if (!/^https?:$/.test(globalThis.location?.protocol || "") || !globalThis.indexedDB) return null;
+  if (!/^https?:$/.test(globalThis.location?.protocol || "")) return null;
   return { win, doc: globalThis.document };
+}
+
+// 保存先への読み書きを、呼んだ順に1つずつ行う。保存（put）の途中でロック・ログアウト（remove）が起きても、
+// remove が put より後に行われ、消したはずの記録が残らないようにする。
+// IndexedDB が応答しなくなっても後の処理が止まらないよう、1つの処理は STORE_OP_TIMEOUT_MS で打ち切る
+// （打ち切った処理が後から終わって記録が残っても、ロック済みの印とサーバーの失効で使えない）。
+const STORE_OP_TIMEOUT_MS = 3000;
+const RESTORE_TIMEOUT_MS = 5000;
+const LOCK_STORE_WAIT_MS = 1500;
+
+function withTimeout(promise, ms) {
+  let timerId = null;
+  const timeout = new Promise((_resolve, reject) => {
+    timerId = globalThis.setTimeout(() => reject(new Error("timeout")), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => globalThis.clearTimeout(timerId));
+}
+
+function serialized(target) {
+  let queue = Promise.resolve();
+  const run = (operation) => {
+    const guarded = () => withTimeout(Promise.resolve().then(operation), STORE_OP_TIMEOUT_MS);
+    const result = queue.then(guarded, guarded);
+    queue = result.catch(() => {});
+    return result;
+  };
+  return {
+    get available() { return target.available; },
+    get: () => run(() => target.get()),
+    put: (record) => run(() => target.put(record)),
+    remove: (expectedId) => run(() => target.remove(expectedId)),
+  };
+}
+
+// ---- ロック済みの印（localStorage。解除状態のIDと時刻だけで、秘密は入れない） ----
+// ロックした解除状態のIDを、同期的に記録する。ロックの要求（keepalive）がサーバーに届かず、IndexedDB の
+// 記録の消去も終わらなかった場合でも、このブラウザでは、その解除状態を戻さない。ほかのタブも、次の確認で
+// この印を見て鍵を捨てる。サーバーに届いたことを確かめたら confirmed にし、届いていなければ次のページで送り直す。
+const TOMBSTONE_KEY = "watashi-vault-locked";
+const TOMBSTONE_MS = 4 * 60 * 60 * 1000 + 60 * 1000;
+
+function readTombstones() {
+  try {
+    const list = JSON.parse(globalThis.localStorage?.getItem(TOMBSTONE_KEY) || "[]");
+    const now = Date.now();
+    return Array.isArray(list)
+      ? list.filter((entry) => entry && typeof entry.id === "string" && now - Number(entry.at) < TOMBSTONE_MS)
+      : [];
+  } catch (_error) { return []; }
+}
+
+function writeTombstones(list) {
+  try { globalThis.localStorage?.setItem(TOMBSTONE_KEY, JSON.stringify(list.slice(-20))); } catch (_error) { /* 使えない環境 */ }
+}
+
+function addTombstone(id) {
+  const list = readTombstones().filter((entry) => entry.id !== id);
+  list.push({ id, at: Date.now(), confirmed: false });
+  writeTombstones(list);
+}
+
+function confirmTombstone(id) {
+  writeTombstones(readTombstones().map((entry) => (entry.id === id ? { ...entry, confirmed: true } : entry)));
+}
+
+function isTombstoned(id) {
+  return Boolean(id) && readTombstones().some((entry) => entry.id === id);
+}
+
+// サーバーの鍵片を消す要求。届いたら（200）、またはログインが切れていたら（401：鍵片はもう取り出せない）、
+// 印を confirmed にする。届かなければ、次に開いたページで送り直す（retryPendingLocks）。
+function sendLock(id, { keepalive = false } = {}) {
+  return api("/api/v1/auth/key-session/lock", {
+    method: "POST", body: { key_session_id: id }, skipLockCheck: true, keepalive,
+  }).then(() => confirmTombstone(id), (error) => { if (error?.status === 401) confirmTombstone(id); });
+}
+
+function retryPendingLocks() {
+  for (const entry of readTombstones()) if (!entry.confirmed) sendLock(entry.id).catch(() => {});
 }
 
 function needUnlockError() {
@@ -289,6 +371,11 @@ function stillCurrent(keys) {
 // 解除が有効かを、復号・暗号化の直前に確かめる。サーバーの鍵片がない古い形（試験の模擬など）では確かめない。
 async function assertFresh() {
   if (!keySession || !(vault.storageKey instanceof Uint8Array)) return;
+  if (isTombstoned(keySession.id)) {
+    // ほかのタブがこの解除状態をロックした（タブ間の知らせが届かなかった場合を含む）。
+    await lockVault("expired", { notifyServer: false, broadcast: false });
+    throw lockedError();
+  }
   const now = Date.now();
   if (now >= keySession.absoluteExpiresAt) {
     await lockVault("absolute");
@@ -308,12 +395,21 @@ async function refreshStatus() {
   try {
     status = await api("/api/v1/auth/key-session/status", { method: "POST", body: { key_session_id: id } });
   } catch (error) {
+    if (epoch !== vaultEpoch || !keySession || keySession.id !== id) throw error;
     if (error.status === 401) { await lockVault("logout", { notifyServer: false }); return false; }
-    // 通信できないときは、手元の期限を過ぎていればロックする（安全側）。
-    if (keySession && Date.now() >= keySession.idleExpiresAt) await lockVault("idle", { notifyServer: false });
+    // 状態を確かめられないとき（通信の失敗、サーバーの障害）は、解除が有効と見なさない。
+    // このページの鍵と表示を捨てる。保存した解除状態は残すので、確かめられるようになれば、
+    // パスキーの確認なしで戻せる（サーバーが有効と答えたときだけ）。
+    const now = Date.now();
+    const reason = now >= keySession.absoluteExpiresAt ? "absolute" : now >= keySession.idleExpiresAt ? "idle" : "unverified";
+    await lockVault(reason, { notifyServer: false, broadcast: false, forgetStored: reason === "unverified" ? false : true });
     throw error;
   }
   if (epoch !== vaultEpoch || !keySession || keySession.id !== id) return false;
+  if (!status || typeof status.active !== "boolean" || (status.active && !status.key_session)) {
+    await lockVault("unverified", { notifyServer: false, broadcast: false, forgetStored: false });
+    return false;
+  }
   if (!status.active) {
     // 手元の期限も過ぎていれば、無操作（または4時間）による期限切れとして知らせる。
     const now = Date.now();
@@ -329,29 +425,39 @@ async function refreshStatus() {
 // ロック。端末上の鍵と表示を捨て、保存した解除状態を消し、ほかのタブに知らせ、サーバーの鍵片も消す。
 // サーバー側の失効と、ここで行う端末上の破棄は別の処理で、どちらかが失敗しても、もう一方は行う。
 export async function lockVault(reason = "manual", {
-  notifyServer = true, broadcast = true, removeAll = false, reloadPage = true,
+  notifyServer = true, broadcast = true, removeAll = false, reloadPage = true, forgetStored = true,
 } = {}) {
   const id = keySession?.id;
   const hadKeys = pageHadKeys || vault.storageKey instanceof Uint8Array;
+  // 1. 端末上の鍵を先に捨てる（このあとの通信や保存の失敗に関係なく）。
   wipeVault();
   keySession = null;
   pageHadKeys = false;
   stopTimer();
-  // 消すのは、このページの解除状態の記録だけ（ログアウトとアカウントの切り替えでは全部）。
-  // IDを持っていないページが、別のタブの新しい記録を消さないようにする。
-  if (removeAll || id) {
-    try { await store.remove(removeAll ? undefined : id); } catch (_error) { /* 保存がない・使えない */ }
+  // 2. ロック済みの印を、同期的に残す（ロックの要求が届かず、IndexedDB の消去が終わらなくても、戻させない）。
+  if (forgetStored && id) addTombstone(id);
+  // 3. 表示していた平文を、保存先や通信を待たずに消す（IndexedDB が止まっても、表示は残らない）。
+  const showing = hadKeys && reloadPage && clearSensitiveView(reason);
+  // 4. サーバーの鍵片を消す要求は、この解除状態（id）だけを指定する。古いタブから遅れて届いても、
+  //    別のタブで新しく解除した鍵片は消えない。ページを読み込み直しても届くよう keepalive で送る（届く保証はない）。
+  if (notifyServer && id) sendLock(id, { keepalive: true }).catch(() => {});
+  // 5. ロックの知らせは、解除状態のIDを付けたときだけ送る（IDのない知らせで、ほかのタブの新しい解除を消さない）。
+  if (broadcast && removeAll) signalTabs({ type: "logout", keySessionId: id || null });
+  else if (broadcast && id) signalTabs({ type: "lock", keySessionId: id });
+  // 6. 保存した記録を消す。消すのは、このページの解除状態の記録だけ（ログアウトとアカウントの切り替えでは全部）。
+  //    IndexedDB が応答しなくても、待つのは LOCK_STORE_WAIT_MS まで。
+  if (forgetStored && (removeAll || id)) {
+    try { await withTimeout(store.remove(removeAll ? undefined : id), LOCK_STORE_WAIT_MS); } catch (_error) { /* 保存がない・使えない・止まった */ }
   }
-  if (broadcast) signalTabs({ type: removeAll ? "logout" : "lock", keySessionId: id || null });
-  if (notifyServer && id) {
-    api("/api/v1/auth/key-session/lock", { method: "POST", body: {}, skipLockCheck: true }).catch(() => {});
-  }
-  if (hadKeys && reloadPage) showLocked(reason);
+  // 7. ページの変数に残った回答も捨てるため、読み込み直す。
+  if (showing) reloadNow();
 }
 
-// 表示していた平文を消して、ページを読み込み直す（ページの変数に残った回答も捨てる）。
-function showLocked(reason) {
-  if (!runtime) return;
+// 表示していた平文を消す（同期的に）。読み込み直す必要があれば true。
+let reloading = false;
+function clearSensitiveView(reason) {
+  if (!runtime || reloading) return false;
+  reloading = true;
   try { globalThis.sessionStorage?.setItem("watashi-lock-reason", reason); } catch (_error) { /* 表示だけの情報 */ }
   const main = runtime.doc.querySelector("#main");
   if (main) {
@@ -359,6 +465,11 @@ function showLocked(reason) {
     note.textContent = "鍵をロックしました。表示していた回答を消して、ページを読み込み直しています…";
     main.replaceChildren(note);
   }
+  return true;
+}
+
+// ページを読み込み直す（ページの変数に残った回答も捨てる）。
+function reloadNow() {
   globalThis.location.reload();
 }
 
@@ -367,6 +478,7 @@ const LOCK_MESSAGES = {
   absolute: "解除から4時間たったため、鍵をロックし、表示していた回答を消しました。もう一度、パスキーで解除してください。",
   logout: "ログアウト（またはログインのし直し）があったため、鍵をロックし、表示していた回答を消しました。",
   key_rotated: "鍵を更新したため、鍵をロックしました。もう一度、パスキーで解除してください。",
+  unverified: "解除の状態を確かめられなかったため（通信の失敗など）、表示していた回答を消しました。通信が戻ったら、もう一度「解除」を押してください。",
 };
 
 function showLockNotice() {
@@ -403,7 +515,7 @@ function receiveSignal(message) {
   if (!message || typeof message !== "object") return;
   if (message.type === "logout") {
     lockVault("logout", { notifyServer: false, broadcast: false });
-  } else if (message.type === "lock" && keySession && (!message.keySessionId || message.keySessionId === keySession.id)) {
+  } else if (message.type === "lock" && keySession && message.keySessionId === keySession.id) {
     lockVault("expired", { notifyServer: false, broadcast: false });
   }
 }
@@ -427,6 +539,7 @@ function stopTimer() {
 async function onTimer() {
   timer = null;
   if (!keySession) return;
+  if (isTombstoned(keySession.id)) { await lockVault("expired", { notifyServer: false, broadcast: false }); return; }
   const now = Date.now();
   if (now >= keySession.absoluteExpiresAt) { await lockVault("absolute"); return; }
   try {
@@ -467,7 +580,9 @@ function installLifecycle() {
   }
   // バックグラウンドからの復帰、戻る操作でのページの復元のときも、期限を確かめる。
   doc.addEventListener("visibilitychange", () => {
-    if (doc.visibilityState === "visible" && keySession) refreshStatus().catch(() => {});
+    if (doc.visibilityState !== "visible" || !keySession) return;
+    if (isTombstoned(keySession.id)) lockVault("expired", { notifyServer: false, broadcast: false });
+    else refreshStatus().catch(() => {});
   });
   win.addEventListener("pageshow", (event) => {
     if (event.persisted && (keySession || pageHadKeys)) {
@@ -485,6 +600,8 @@ function installLifecycle() {
   });
   if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", showLockNotice, { once: true });
   else showLockNotice();
+  // 前のページで送ったロックの要求が、サーバーに届いたことを確かめられていなければ、送り直す。
+  retryPendingLocks();
 }
 
 if (runtime) installLifecycle();
@@ -505,28 +622,58 @@ async function adoptUnlocked(opened, serverKeySession) {
   }
   keySession = sessionTimes(serverKeySession);
   schedule();
+  const epoch = vaultEpoch;
+  const saving = keySession;
   const persisted = await persistVault(store, {
-    keySession,
+    keySession: saving,
     serverSecret: b64urlToBytes(serverKeySession.secret),
-    vault,
+    vault: { ...vault },
   });
+  // 保存の途中でロック・ログアウトした場合は、遅れて書かれた記録を消す（鍵片はサーバーで失効済み）。
+  if (epoch !== vaultEpoch) {
+    try { await store.remove(saving.id); } catch (_error) { /* 保存がない・使えない */ }
+    return;
+  }
   if (runtime && !persisted) {
     reportClientEvent({ event: "vault", stage: "persist", outcome: "unavailable" });
   }
 }
 
 // ページを開いたときに、保存した解除状態から鍵を戻す。パスキーの確認は出さない。戻せたら true。
-export async function restoreUnlock() {
+let restoreInFlight = null;
+
+export function restoreUnlock() {
+  // 同じページで同時に呼ばれたとき（ページの初期化と「解除」の押下など）は、1回の結果を共有する。
+  if (!restoreInFlight) restoreInFlight = restoreOnce().finally(() => { restoreInFlight = null; });
+  return restoreInFlight;
+}
+
+async function restoreOnce() {
   if (vault.storageKey instanceof Uint8Array) {
     try { await assertFresh(); } catch (_error) { return false; }
     return vault.storageKey instanceof Uint8Array;
   }
   if (!store.available) return false;
   const epoch = vaultEpoch;
-  const restored = await restoreVault(store, (id) => api("/api/v1/auth/key-session/open", {
-    method: "POST", body: { key_session_id: id }, skipLockCheck: true,
-  }));
+  let restored = null;
+  try {
+    // 戻せるのは、サーバーがこの解除状態を有効と答えたときだけ（open が鍵片を返したとき）。
+    // このブラウザでロック済みの解除状態は、サーバーの答えに関係なく戻さず、ロックの要求を送り直す。
+    // IndexedDB やサーバーが応答しなくても、RESTORE_TIMEOUT_MS で諦めて、パスキーでの解除へ進める。
+    restored = await withTimeout(restoreVault(store, (id) => api("/api/v1/auth/key-session/open", {
+      method: "POST", body: { key_session_id: id }, skipLockCheck: true,
+    }), Date.now(), {
+      blocked: (id) => {
+        if (!isTombstoned(id)) return false;
+        sendLock(id).catch(() => {});
+        return true;
+      },
+    }), RESTORE_TIMEOUT_MS);
+  } catch (_error) {
+    return false;
+  }
   if (!restored || epoch !== vaultEpoch) return false;
+  if (isTombstoned(restored.keySession.id)) return false;
   wipeVault();
   Object.assign(vault, restored.vault);
   pageHadKeys = true;

@@ -76,8 +76,11 @@ globalThis.fetch = async (path, options = {}) => {
     return reply(200, row?.active ? { active: true, key_session: view(body.key_session_id, false) } : { active: false });
   }
   if (path === "/api/v1/auth/key-session/lock") {
+    // 実際のサーバーと同じく、指定した解除状態だけを消す。
     server.lockCalls += 1;
-    for (const row of server.sessions.values()) row.active = false;
+    server.lockBodies = [...(server.lockBodies || []), { body, keepalive: Boolean(options.keepalive) }];
+    const row = server.sessions.get(body.key_session_id);
+    if (row) row.active = false;
     return reply(200, { ok: true });
   }
   if (path === "/api/v1/auth/logout") return reply(200, { ok: true });
@@ -181,6 +184,7 @@ assert.ok(keyBefore.some((byte) => byte !== 0), "渡した鍵の複製は、呼�
 // 5. ロックの後に遅れて届いた復号の結果は使わない。
 const fifth = await openPage();
 await fifth.unlock();
+const fifthId = record.keySessionId;
 let release;
 server.answerDelay = new Promise((resolve) => { release = resolve; });
 const late = fifth.loadAnswerDocument();
@@ -190,6 +194,8 @@ release();
 server.answerDelay = null;
 await assert.rejects(late, (error) => error.code === "reauth_required", "ロック後に届いた回答は返さない");
 assert.equal(server.lockCalls, 1, "サーバーの鍵片も消す");
+assert.deepEqual(server.lockBodies.at(-1), { body: { key_session_id: fifthId }, keepalive: true },
+  "消すのは、この解除状態の鍵片だけ。読み込み直しても届くよう keepalive で送る");
 assert.equal(record, null);
 
 // 6. ロックの通知を受け損ねた古いタブ：サーバーが断った保存（403 reauth_required）で、鍵を捨てる。

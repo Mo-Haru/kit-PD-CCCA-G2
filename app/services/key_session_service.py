@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from datetime import timedelta
+import threading
+import time
+from datetime import timedelta, timezone
 
 from flask import current_app, request
-from sqlalchemy import or_, update
+from sqlalchemy import and_, or_, update
 
 from app.extensions import db
 from app.models import AuthSession, KeySession, UserDataKey, utcnow
@@ -49,12 +51,46 @@ def _erase(condition, reason: str, now) -> int:
 
 
 def erase_expired(now=None) -> int:
-    """期限の切れた鍵片を消す（どのアカウントのものでも）。コミットは呼び出し側。"""
+    """期限の切れた鍵片を消す（どのアカウントのものでも）。コミットは呼び出し側。
+
+    期限を過ぎた鍵片は、消す前でも API では返さない（_active_row が時刻で判断する）。ここで行うのは、
+    DB の値そのものを NULL にする消去で、API での拒否とは別の処理。消去は、
+      - 鍵片を扱う API の呼び出しのついで（1つのプロセスで1分に1回まで。maybe_erase_expired）
+      - 管理コマンド flask purge-key-sessions（公開環境では、systemd のタイマーなどで5分ごとに実行する）
+    で行う。DB のバックアップやスナップショットには、取った時点で有効だった鍵片が残る（docs/morishita.md）。
+    """
     now = now or utcnow()
     return _erase(
         or_(KeySession.last_activity_at <= now - _idle(), KeySession.absolute_expires_at <= now),
         "expired", now,
     )
+
+
+PURGE_INTERVAL_SECONDS = 60
+_purge_lock = threading.Lock()
+_last_purge = 0.0
+
+
+def maybe_erase_expired() -> int:
+    """前の消去から1分以上たっていれば、期限切れの鍵片を消してコミットする。消した件数を返す。
+
+    呼び出し側に、まだコミットしていない変更がないところで呼ぶ（ここでコミットするため）。
+    """
+    global _last_purge
+    now_monotonic = time.monotonic()
+    with _purge_lock:
+        if now_monotonic - _last_purge < PURGE_INTERVAL_SECONDS:
+            return 0
+        _last_purge = now_monotonic
+    erased = erase_expired()
+    db.session.commit()
+    return erased
+
+
+def reset_purge_timer_for_test() -> None:
+    global _last_purge
+    with _purge_lock:
+        _last_purge = 0.0
 
 
 def revoke_all(reason: str, now=None) -> int:
@@ -123,6 +159,11 @@ def issue(user_id: str, session_row: AuthSession, passkey_id: str, data_key_id: 
     return view(row, include_secret=True)
 
 
+def _iso_ms(value) -> str:
+    utc = value.astimezone(timezone.utc)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
+
+
 def view(row: KeySession, *, include_secret: bool = False) -> dict:
     idle_at = row.last_activity_at + _idle()
     body = {
@@ -132,6 +173,9 @@ def view(row: KeySession, *, include_secret: bool = False) -> dict:
         # 先に来る方の期限。ブラウザはこの時刻に状態を確かめ直す。
         "idle_expires_at": iso(min(idle_at, row.absolute_expires_at)),
         "absolute_expires_at": iso(row.absolute_expires_at),
+        # 発行の時刻（ミリ秒まで）。ブラウザは、保存した記録の新旧をこれで比べ、
+        # 古いタブの遅れた保存が、新しい解除状態の記録を上書きしないようにする。
+        "issued_at": _iso_ms(row.created_at),
     }
     if include_secret:
         body["secret"] = b64encode(row.secret)
@@ -167,6 +211,7 @@ def require_unlocked(session_row: AuthSession) -> KeySession:
 
     コードは以前の15分の再認証と同じ reauth_required にして、既存の画面の扱い（解除をやり直す案内）を使う。
     """
+    maybe_erase_expired()
     row = _active_row(session_row)
     if row is None:
         raise ApiError("reauth_required", 403, LOCKED_MESSAGE)
@@ -185,6 +230,7 @@ def open_secret(body: dict) -> dict:
     """ページを開いたときに、保存した解除状態を開くための鍵片を返す。無操作の時間は延ばさない。"""
     key_session_id = _key_session_id(body)
     _user, session_row, _passkey = load_login()
+    maybe_erase_expired()
     row = _active_row(session_row, key_session_id)
     if row is None:
         raise ApiError("key_session_unavailable", 404, LOCKED_MESSAGE)
@@ -195,6 +241,7 @@ def status(body: dict) -> dict:
     """解除の状態と期限だけを返す（鍵片は返さない）。無操作の時間は延ばさない。"""
     key_session_id = _key_session_id(body)
     _user, session_row, _passkey = load_login()
+    maybe_erase_expired()
     row = _active_row(session_row, key_session_id)
     if row is None:
         return {"active": False}
@@ -230,12 +277,18 @@ def record_activity(body: dict) -> dict:
 
 
 def lock(body: dict) -> dict:
-    """利用者のロック、または無操作の期限でブラウザがロックしたとき。このログインセッションの鍵片を消す。"""
-    expect_fields(body, set())
+    """ブラウザがロックしたとき（利用者の操作、無操作・4時間の期限など）。指定した鍵片だけを消す。
+
+    消すのは、このログインセッションの、指定した解除状態（key_session_id）の鍵片だけ。古いタブから遅れて
+    届いたロックの要求が、別のタブで新しく解除した鍵片を消さないようにするため。指定した鍵片が無い・
+    すでに消えている・別のログインセッションのものなら、何もしない（応答は同じ）。
+    """
+    key_session_id = _key_session_id(body)
     user, session_row, _passkey = load_login()
-    erased = revoke_for_session(session_row.id, "locked")
+    erased = _erase(and_(KeySession.id == key_session_id, KeySession.session_id == session_row.id),
+                    "locked", utcnow())
     if erased:
-        audit("key_session_locked", "auth_session", session_row.id, "success", actor_id=user.id)
+        audit("key_session_locked", "key_session", key_session_id, "success", actor_id=user.id)
     db.session.commit()
     return {"ok": True}
 

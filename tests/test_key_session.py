@@ -190,7 +190,7 @@ def test_secret_is_bound_to_the_login_session_and_account(client, app):
 def test_logout_and_lock_erase_the_secret(client, app):
     passkey, created, _public = register(client)
     first = created["key_session"]["id"]
-    assert post(client, "/api/v1/auth/key-session/lock", {}).status_code == 200
+    assert post(client, "/api/v1/auth/key-session/lock", {"key_session_id": first}).status_code == 200
     assert row(app, first).secret is None and row(app, first).revoke_reason == "locked"
     assert open_secret(client, first).status_code == 404
     second = unlock(client, passkey)["id"]
@@ -302,8 +302,8 @@ def test_unlocked_session_can_share_without_another_passkey_prompt(client, app):
 
 
 def test_invitation_link_needs_login_only(client, app):
-    passkey, _owner, _public = register(client)
-    post(client, "/api/v1/auth/key-session/lock", {})
+    passkey, owner, _public = register(client)
+    post(client, "/api/v1/auth/key-session/lock", {"key_session_id": owner["key_session"]["id"]})
     invited = post(client, "/api/v1/family/invitations", {"kind": "open"})
     assert invited.status_code == 200, invited.get_json()
     del passkey
@@ -311,7 +311,7 @@ def test_invitation_link_needs_login_only(client, app):
 
 def test_locked_session_cannot_share_or_save(client, app):
     passkey, owner, _public = register(client)
-    post(client, "/api/v1/auth/key-session/lock", {})
+    post(client, "/api/v1/auth/key-session/lock", {"key_session_id": owner["key_session"]["id"]})
     token = secrets.token_bytes(32)
     public, _private = hpke_keypair()
     qr = post(client, "/api/v1/qr-shares", qr_body(owner["user_id"], "timed", public, token, b"x",

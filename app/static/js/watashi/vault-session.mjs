@@ -52,6 +52,13 @@ function request(operation) {
   });
 }
 
+// 保存しようとする記録で、今の記録を置き換えてよいか。別の解除状態の、より新しい（後に発行された）記録は
+// 置き換えない。古いタブの遅れた保存が、別のタブで新しく解除した記録を上書きしないようにするため。
+export function shouldReplace(current, next) {
+  if (!current || current.keySessionId === next.keySessionId) return true;
+  return (Number(next.issuedAt) || 0) > (Number(current.issuedAt) || 0);
+}
+
 export function createIdbStore(indexedDB) {
   let opening = null;
   function open() {
@@ -81,7 +88,14 @@ export function createIdbStore(indexedDB) {
   return {
     available: true,
     get: () => run("readonly", (store) => request(store.get(SLOT))),
-    put: (record) => run("readwrite", (store) => request(store.put(record, SLOT))),
+    // 読んで比べてから書くまでを1つのトランザクションで行う（ほかのタブの書き込みと混ざらない）。
+    // 置き換えなかったときは false を返す。
+    put: (record) => run("readwrite", async (store) => {
+      const current = await request(store.get(SLOT));
+      if (!shouldReplace(current, record)) return false;
+      await request(store.put(record, SLOT));
+      return true;
+    }),
     // expectedId を渡したときは、その解除状態の記録だけを消す（別のタブが新しく保存した記録は残す）。
     remove: (expectedId) => run("readwrite", async (store) => {
       const current = await request(store.get(SLOT));
@@ -105,11 +119,15 @@ export const unavailableStore = {
 // 解除に成功したときに呼ぶ。保存できたら true。できなければ false（メモリだけで続ける）。
 // serverSecret（S）は、使い終わったら0で上書きする。
 export async function persistVault(store, { keySession, serverSecret, vault }) {
+  // 鍵の束は、待ち時間の前に（呼ばれた時点の鍵で）作る。待っている間にロックで鍵が0で上書きされても、
+  // その値を保存しない。使い終わったら0で上書きする。
+  let payload = null;
   try {
     if (!store.available) return false;
+    payload = encodePayload(vault);
     const deviceKey = await createDeviceKey();
     const sealed = await sealSessionVault({
-      payload: encodePayload(vault),
+      payload,
       deviceKey,
       serverSecret,
       userId: vault.userId,
@@ -126,6 +144,7 @@ export async function persistVault(store, { keySession, serverSecret, vault }) {
       outerNonce: sealed.outerNonce,
       ciphertext: sealed.ciphertext,
       absoluteExpiresAt: keySession.absoluteExpiresAt,
+      issuedAt: keySession.issuedAt || 0,
     });
     return true;
   } catch (_error) {
@@ -133,17 +152,24 @@ export async function persistVault(store, { keySession, serverSecret, vault }) {
     return false;
   } finally {
     serverSecret?.fill?.(0);
+    payload?.fill?.(0);
   }
 }
 
 // ページを開いたときに呼ぶ。開けたら { vault, keySession }、開けなければ null。
 // fetchSecret(keySessionId) は、サーバーから S を受け取る（期限切れ・失効なら status 404/401/403 で失敗する）。
-export async function restoreVault(store, fetchSecret, now = Date.now()) {
+// blocked(id) が true の解除状態（このブラウザでロック済み）は、サーバーが有効と答えても戻さない。
+export async function restoreVault(store, fetchSecret, now = Date.now(), { blocked = () => false } = {}) {
   if (!store.available) return null;
   let record;
   try { record = await store.get(); } catch (_error) { return null; }
   if (!record || record.v !== 1 || !record.deviceKey || typeof record.keySessionId !== "string") return null;
   if (typeof record.absoluteExpiresAt === "number" && record.absoluteExpiresAt <= now) {
+    await store.remove(record.keySessionId).catch(() => {});
+    return null;
+  }
+  if (blocked(record.keySessionId)) {
+    // このブラウザでロックした解除状態（ロックの要求がサーバーに届かなかった場合を含む）。
     await store.remove(record.keySessionId).catch(() => {});
     return null;
   }
@@ -195,6 +221,7 @@ export function sessionTimes(keySession, checkedAt = Date.now()) {
     id: keySession.id,
     idleExpiresAt: Date.parse(keySession.idle_expires_at),
     absoluteExpiresAt: Date.parse(keySession.absolute_expires_at),
+    issuedAt: Date.parse(keySession.issued_at) || 0,
     checkedAt,
   };
 }
