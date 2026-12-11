@@ -73,6 +73,8 @@ export function bindAnswersPage(root, api = client) {
   // 保存済みでも、この画面の選択肢にない回答。保存のときは、元の値を残す。
   let kept = {};
   let previous = {};
+  // わたしノートの「書き直す」から来たときに開く質問（URLの#以降が指す要素）。
+  let landing = null;
 
   function show(text, error = false) { notify(root, node("status"), text, error); }
   function saved(text) { node("saveMessage").textContent = text; }
@@ -126,6 +128,9 @@ export function bindAnswersPage(root, api = client) {
     show("回答の暗号化を解除しています…");
     await api.unlock();
     await load();
+    // 解除ボタンはページの先頭にあり、押すと画面が先頭へ戻る。わたしノートの「書き直す」から来たときは、
+    // 解除して読み込んだあと、その質問の位置へもう一度移る。
+    landing?.scrollIntoView?.({ block: "start" });
   }
 
   for (const box of root.querySelectorAll(".answer-checkbox")) {
@@ -205,6 +210,7 @@ export function bindAnswersPage(root, api = client) {
   const targetPage = target ? pages.findIndex(element => element.contains(target)) : -1;
   showPage(Math.max(targetPage, 0));
   target?.scrollIntoView?.({ block: "start" });
+  landing = target;
   sync();
   return run(async () => {
     const session = await api.api("/api/v1/auth/session");

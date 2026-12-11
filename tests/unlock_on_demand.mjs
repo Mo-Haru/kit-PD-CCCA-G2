@@ -112,4 +112,18 @@ for (const [label, bind] of [["answers", bindAnswersPage], ["note", bindNotePage
   }
 }
 
+// わたしノートの「書き直す」から来たとき: 解除ボタン（ページの先頭）を押して読み込んだあと、その質問の位置へ戻る。
+{
+  const { root, node } = page();
+  root.defaultView.location.hash = "#q-free";
+  const question = node("q-free");
+  let scrolled = 0;
+  question.scrollIntoView = () => { scrolled += 1; };
+  const client = fakeClient();
+  await bindAnswersPage(root, client);
+  assert.equal(scrolled, 1, "開いたときに、その質問へ移る");
+  await node("unlock-here").listeners.click();
+  assert.equal(scrolled, 2, "解除して読み込んだあと、もう一度その質問へ移る");
+}
+
 console.log("Unlock on demand passed");
