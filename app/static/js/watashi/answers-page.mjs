@@ -108,6 +108,9 @@ export function bindAnswersPage(root, api = client) {
     } finally { busy = false; sync(); }
   }
   // 回答を読み込んだあとでログインや解除が切れたとき、入力を残したまま、この画面で本人確認をやり直せるようにする。
+  // （PR #19 の機能。PR2 以降は、ログアウト・解除の期限切れ・サーバーの拒否で client.mjs がロックし、
+  //   入力途中の回答も含めて表示を消して読み込み直す仕様（方針A、2026-12-11）なので、ふつうはここまで来ない。
+  //   仕様の違いは docs/worklog/2026-12-11-pr19-integration.md。#19 の変更として残している。）
   async function accessLost() {
     if (!ready) return false;
     try {

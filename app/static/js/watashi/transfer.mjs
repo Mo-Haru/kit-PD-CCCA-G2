@@ -80,6 +80,16 @@ async function refreshSource() {
       await syncAccess().catch(() => {});
       return;
     }
+    // 鍵の解除が切れたとき（PR2：無操作15分・4時間・ほかのタブのロックなど）は、サーバーが403 reauth_required で断る。
+    // ログインは続いているので、移行IDは残して見るのを止め、この画面で鍵を解除したら再開する（2秒ごとの失敗の表示を続けない）。
+    if (error.code === "reauth_required") {
+      window.clearInterval(timer);
+      timer = 0;
+      document.querySelector("#source-state").textContent = "鍵の解除が切れたため、状態を確認できません";
+      show("鍵の解除が切れました。移行IDは残しています。「この画面で鍵を解除」を押すと、進行中の移行の続きを確認できます。");
+      await syncAccess().catch(() => {});
+      return;
+    }
     throw error;
   }
   document.querySelector("#source-id").textContent = sourceId;
