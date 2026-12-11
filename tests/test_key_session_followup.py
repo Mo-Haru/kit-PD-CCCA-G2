@@ -105,14 +105,12 @@ def test_refusal_and_erasure_are_separate(client, app):
 
 
 def test_purge_command_erases_only_expired_secrets(client, app):
-    idle = expired_secret(app, client, minutes=20)
-    absolute_client = app.test_client()
-    _passkey, created, _public = register(absolute_client)
-    absolute = created["key_session"]["id"]
+    # 鍵片の発行（登録・解除）でも期限切れは消えるので、3人を先に登録してから、時刻をずらす。
+    idle = register(client)[1]["key_session"]["id"]
+    absolute = register(app.test_client())[1]["key_session"]["id"]
+    active = register(app.test_client())[1]["key_session"]["id"]
+    shift(app, idle, last_activity_at=utcnow() - timedelta(minutes=20))
     shift(app, absolute, created_at=utcnow() - timedelta(hours=5), absolute_expires_at=utcnow() - timedelta(minutes=1))
-    active_client = app.test_client()
-    _passkey, active_created, _public = register(active_client)
-    active = active_created["key_session"]["id"]
     with app.app_context():
         result = app.test_cli_runner().invoke(args=["purge-key-sessions"])
     assert result.exit_code == 0, result.output

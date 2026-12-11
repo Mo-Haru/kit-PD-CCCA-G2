@@ -303,4 +303,36 @@ const currentId = () => `ks-${server.sequence}`;
   assert.equal(reloads, 1);
 }
 
+// L13. ロックで読み込み直しを始めたあとは、ページの通信を完了させない（消えた画面を操作しない、平文を表示し直さない）。
+//      サーバーへのロックの要求だけは送る。
+{
+  const { page } = await openPage();
+  await page.unlock();
+  const id = currentId();
+  await page.lockVault("manual");
+  await settle();
+  assert.equal(reloads, 1);
+  assert.deepEqual(server.lockBodies.at(-1)?.body, { key_session_id: id }, "ロックの要求は送る");
+  let settled = false;
+  page.api("/api/v1/auth/session").then(() => { settled = true; }, () => { settled = true; });
+  await settle();
+  assert.equal(settled, false, "ページの通信は完了しない");
+}
+
+// L14. ログイン状態の確認で、サーバー側だけでログインが切れていたと分かったら、鍵と表示を捨てる。
+{
+  const { page } = await openPage();
+  await page.unlock();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (path, options) => (path === "/api/v1/auth/session"
+    ? new Response(JSON.stringify({ authenticated: false }), { status: 200 }) : realFetch(path, options));
+  let settled = false;
+  page.api("/api/v1/auth/session").then(() => { settled = true; }, () => { settled = true; });
+  await settle();
+  globalThis.fetch = realFetch;
+  assert.equal(page.getUnlockState().unlocked, false);
+  assert.equal(reloads, 1, "表示を消して読み込み直す");
+  assert.equal(settled, false, "呼び出し側（回答の画面など）の処理は、そこで止まる");
+}
+
 console.log("Client lifecycle passed");
