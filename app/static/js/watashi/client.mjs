@@ -25,6 +25,7 @@ import {
   unwrapStorageKey,
   wrapStorageKey,
 } from "./crypto.mjs";
+import { outcomeOf, reportClientEvent, userActivation } from "./diagnostics.mjs";
 
 const vault = {
   storageKey: null,
@@ -127,10 +128,86 @@ function prfOutput(credential) {
   return new Uint8Array(first);
 }
 
-function rememberBundle(bundle, keyId) {
-  vault.receivePublic = b64urlToBytes(bundle.receive.publicKey);
-  vault.receivePrivate = b64urlToBytes(bundle.receive.privateKey);
-  vault.receiveKeyId = keyId || bundle.receive.keyId || null;
+// --- パスキーの操作（WebAuthn）は、このページで同時に1つだけ ---
+// 同時に2つ目を始めると、ブラウザが先の操作を中断（AbortError）したり、利用者が
+// どちらの確認画面か分からなくなったりする。2つ目はすぐに断り、先の操作は続ける。
+let ceremonyInFlight = false;
+
+function busyError(stage) {
+  const error = new Error("別のパスキーの操作が進んでいます。終わってから、もう一度お試しください。");
+  error.code = "webauthn_busy";
+  error.diagnostic = "busy";
+  reportClientEvent({ event: "webauthn", stage, outcome: "busy", activation: userActivation() });
+  return error;
+}
+
+// navigator.credentials を呼ぶ唯一の場所。呼ぶ直前に、利用者の操作の直後だったか（userActivation）を控える。
+// iOS などで、ページを開いた直後の自動の呼び出しが断られていないかを調べるため。
+async function ceremony(stage, kind, publicKey) {
+  if (ceremonyInFlight) throw busyError(stage);
+  ceremonyInFlight = true;
+  const activation = userActivation();
+  try {
+    const request = { publicKey: publicKeyRequest(publicKey) };
+    const credential = kind === "create"
+      ? await navigator.credentials.create(request)
+      : await navigator.credentials.get(request);
+    if (!credential) {
+      const error = new Error("パスキーの操作が完了しませんでした。");
+      error.name = "NotAllowedError";
+      throw error;
+    }
+    return { credential, activation };
+  } catch (error) {
+    reportClientEvent({ event: "webauthn", stage, outcome: outcomeOf(error), activation });
+    throw error;
+  } finally {
+    ceremonyInFlight = false;
+  }
+}
+
+// パスキーの操作のあと、手続き全体（PRFの確認、鍵の解除、サーバーの検証）の結果を診断記録に残す。
+// PRFは出力の有無だけを記録する（出力そのものは記録しない）。
+async function finishCeremony(stage, { credential, activation }, usesPrf, work) {
+  const prf = usesPrf ? (prfOutput(credential) ? "present" : "absent") : undefined;
+  try {
+    const result = await work(credential);
+    reportClientEvent({ event: "webauthn", stage, outcome: "success", activation, prf });
+    return result;
+  } catch (error) {
+    reportClientEvent({ event: "webauthn", stage, outcome: outcomeOf(error), activation, prf });
+    throw error;
+  }
+}
+
+function prfMissing(message) {
+  const error = new Error(message);
+  error.diagnostic = "prf_missing";
+  return error;
+}
+
+// 鍵の世代。ログアウトで進める。解除やアカウント作成の途中でログアウトしたとき、
+// 遅れて終わった処理が古い鍵を置き直さないよう、始めたときの世代と比べてから鍵を置く。
+let vaultEpoch = 0;
+
+function supersededError() {
+  const error = new Error("途中でログアウトしたため、鍵の解除を取り消しました。もう一度ログインしてください。");
+  error.code = "unlock_superseded";
+  error.diagnostic = "superseded";
+  return error;
+}
+
+function wipeVault() {
+  vaultEpoch += 1;
+  // 鍵の参照を手放す。ここでは0で上書きしない。進行中の処理（パスキーの追加や端末移行）が
+  // 同じバイト列を参照していると、0の鍵を包んだ封筒を保存してしまうおそれがあるため。
+  // 上書きは、参照の受け渡しを複製に改める PR2 で行う。JavaScriptでは複製まで消せる保証はない。
+  vault.storageKey = null;
+  vault.dataKeyId = null;
+  vault.userId = null;
+  vault.receivePrivate = null;
+  vault.receivePublic = null;
+  vault.receiveKeyId = null;
 }
 
 async function protectNewKey({ options, credential, prf }) {
@@ -179,22 +256,27 @@ async function protectNewKey({ options, credential, prf }) {
 export async function registerAccount(displayName) {
   const prf = await detectPrf();
   if (!canRegister(prf)) throw new Error(prf.reason);
+  const epoch = vaultEpoch;
   const options = await api("/api/v1/auth/register/options", { method: "POST", body: { display_name: displayName } });
-  const credential = await navigator.credentials.create({ publicKey: publicKeyRequest(options.public_key) });
-  const output = prfOutput(credential);
-  if (!output) {
-    throw new Error("このパスキーはPRFに対応していません。登録を完了していません。対応するパスキーで最初からやり直してください。");
-  }
-  const protectedKey = await protectNewKey({ options, credential, prf: output });
-  const created = await api("/api/v1/auth/register/verify", {
-    method: "POST",
-    body: {
-      credential: credentialJson(credential),
-      envelope: protectedKey.envelope,
-      encryption_public_key: bytesToB64url(protectedKey.receive.publicKey),
-      key_bundle: protectedKey.keyBundle,
-    },
+  const started = await ceremony("register", "create", options.public_key);
+  const { created, protectedKey } = await finishCeremony("register", started, true, async (credential) => {
+    const output = prfOutput(credential);
+    if (!output) {
+      throw prfMissing("このパスキーはPRFに対応していません。登録を完了していません。対応するパスキーで最初からやり直してください。");
+    }
+    const protectedKey = await protectNewKey({ options, credential, prf: output });
+    const created = await api("/api/v1/auth/register/verify", {
+      method: "POST",
+      body: {
+        credential: credentialJson(credential),
+        envelope: protectedKey.envelope,
+        encryption_public_key: bytesToB64url(protectedKey.receive.publicKey),
+        key_bundle: protectedKey.keyBundle,
+      },
+    });
+    return { created, protectedKey };
   });
+  if (epoch !== vaultEpoch) throw supersededError();
   vault.storageKey = protectedKey.storageKey;
   vault.dataKeyId = created.data_key_id;
   vault.userId = created.user_id;
@@ -210,39 +292,42 @@ export async function addPasskey() {
   if (!(vault.storageKey instanceof Uint8Array)) {
     throw new Error("先に今のパスキーで鍵を解除してください。新しいパスキーは、今ある保管用鍵を包み直します。");
   }
+  const storageKey = vault.storageKey;
   const options = await api("/api/v1/auth/passkeys/options", { method: "POST", body: {} });
-  const credential = await navigator.credentials.create({ publicKey: publicKeyRequest(options.public_key) });
-  const output = prfOutput(credential);
-  if (!output) {
-    throw new Error("追加したパスキーはPRFに対応していません。サーバーには登録していません。");
-  }
-  const salt = randomBytes(32);
-  const nonce = randomBytes(12);
-  const wrapped = await wrapStorageKey({
-    prfOutput: output,
-    kdfSalt: salt,
-    storageKey: vault.storageKey,
-    nonce,
-    userHandleB64: options.user_handle,
-    credentialIdB64: credential.id,
-    dataKeyId: options.data_key_id,
-  });
-  const created = await api("/api/v1/auth/passkeys/verify", {
-    method: "POST",
-    body: {
-      credential: credentialJson(credential),
-      envelope: {
-        prf_input: options.prf_input,
-        kdf_salt: bytesToB64url(salt),
-        wrapped_key: bytesToB64url(wrapped),
-        nonce: bytesToB64url(nonce),
-        kdf_version: 1,
-        crypto_version: 1,
+  const started = await ceremony("add_passkey", "create", options.public_key);
+  const created = await finishCeremony("add_passkey", started, true, async (credential) => {
+    const output = prfOutput(credential);
+    if (!output) {
+      throw prfMissing("追加したパスキーはPRFに対応していません。サーバーには登録していません。");
+    }
+    const salt = randomBytes(32);
+    const nonce = randomBytes(12);
+    const wrapped = await wrapStorageKey({
+      prfOutput: output,
+      kdfSalt: salt,
+      storageKey,
+      nonce,
+      userHandleB64: options.user_handle,
+      credentialIdB64: credential.id,
+      dataKeyId: options.data_key_id,
+    });
+    return api("/api/v1/auth/passkeys/verify", {
+      method: "POST",
+      body: {
+        credential: credentialJson(credential),
+        envelope: {
+          prf_input: options.prf_input,
+          kdf_salt: bytesToB64url(salt),
+          wrapped_key: bytesToB64url(wrapped),
+          nonce: bytesToB64url(nonce),
+          kdf_version: 1,
+          crypto_version: 1,
+        },
       },
-    },
+    });
   });
   try {
-    await provePasskey(created.passkey_id, vault.storageKey);
+    await provePasskey(created.passkey_id, storageKey);
   } catch (error) {
     await api(`/api/v1/auth/passkeys/${created.passkey_id}/disable`, { method: "POST", body: {} }).catch(() => {});
     throw error;
@@ -252,26 +337,42 @@ export async function addPasskey() {
 
 async function provePasskey(passkeyId, storageKey) {
   const proof = await api(`/api/v1/auth/passkeys/${passkeyId}/proof/options`, { method: "POST", body: {} });
-  const assertion = await navigator.credentials.get({ publicKey: publicKeyRequest(proof.public_key) });
-  const output = prfOutput(assertion);
-  if (!output) throw new Error("追加したパスキーでは鍵を解けません。追加を取り消しました。");
-  const envelope = proof.envelope;
-  const opened = await unwrapStorageKey({
-    prfOutput: output,
-    kdfSalt: b64urlToBytes(envelope.kdf_salt),
-    wrappedKey: b64urlToBytes(envelope.wrapped_key),
-    nonce: b64urlToBytes(envelope.nonce),
-    userHandleB64: bytesToB64url(new Uint8Array(assertion.response.userHandle)),
-    credentialIdB64: assertion.id,
-    dataKeyId: envelope.data_key_id,
+  const started = await ceremony("prove_passkey", "get", proof.public_key);
+  return finishCeremony("prove_passkey", started, true, async (assertion) => {
+    const output = prfOutput(assertion);
+    if (!output) throw prfMissing("追加したパスキーでは鍵を解けません。追加を取り消しました。");
+    const envelope = proof.envelope;
+    const opened = await openWrappedKey({
+      prfOutput: output,
+      kdfSalt: b64urlToBytes(envelope.kdf_salt),
+      wrappedKey: b64urlToBytes(envelope.wrapped_key),
+      nonce: b64urlToBytes(envelope.nonce),
+      userHandleB64: bytesToB64url(new Uint8Array(assertion.response.userHandle)),
+      credentialIdB64: assertion.id,
+      dataKeyId: envelope.data_key_id,
+    }, "追加したパスキーでは今の保管用鍵を開けません。追加を取り消しました。");
+    if (!sameBytes(opened, storageKey)) {
+      const error = new Error("追加したパスキーでは今の保管用鍵を開けません。追加を取り消しました。");
+      error.diagnostic = "unwrap_failed";
+      throw error;
+    }
+    return api(`/api/v1/auth/passkeys/${passkeyId}/proof/verify`, {
+      method: "POST",
+      body: { credential: credentialJson(assertion) },
+    });
   });
-  if (!sameBytes(opened, storageKey)) {
-    throw new Error("追加したパスキーでは今の保管用鍵を開けません。追加を取り消しました。");
+}
+
+// パスキーで包んだ保管用鍵を開く。開けないとき（別のパスキー、壊れた封筒）は、
+// Web Crypto の内部の文言ではなく、利用者に分かる文言にして、診断記録では unwrap_failed とする。
+async function openWrappedKey(parts, message) {
+  try {
+    return await unwrapStorageKey(parts);
+  } catch (_cause) {
+    const error = new Error(message);
+    error.diagnostic = "unwrap_failed";
+    throw error;
   }
-  return api(`/api/v1/auth/passkeys/${passkeyId}/proof/verify`, {
-    method: "POST",
-    body: { credential: credentialJson(assertion) },
-  });
 }
 
 function sameBytes(left, right) {
@@ -286,96 +387,129 @@ export async function registerTransferredPasskey(transferToken, storageKey) {
   if (!canRegister(prf)) throw new Error(prf.reason);
   const headers = { "X-Transfer-Token": transferToken };
   const options = await api("/api/v1/transfer/passkey/options", { method: "POST", headers });
-  const credential = await navigator.credentials.create({ publicKey: publicKeyRequest(options.public_key) });
-  const output = prfOutput(credential);
-  if (!output) {
-    throw new Error("このパスキーはPRFに対応していません。古いパスキーは無効化していません。");
-  }
-  const salt = randomBytes(32);
-  const nonce = randomBytes(12);
-  const wrapped = await wrapStorageKey({
-    prfOutput: output,
-    kdfSalt: salt,
-    storageKey,
-    nonce,
-    userHandleB64: options.user_handle,
-    credentialIdB64: credential.id,
-    dataKeyId: options.data_key_id,
-  });
-  return api("/api/v1/transfer/passkey/verify", {
-    method: "POST",
-    headers,
-    body: {
-      credential: credentialJson(credential),
-      envelope: {
-        prf_input: options.prf_input,
-        kdf_salt: bytesToB64url(salt),
-        wrapped_key: bytesToB64url(wrapped),
-        nonce: bytesToB64url(nonce),
-        kdf_version: 1,
-        crypto_version: 1,
+  const started = await ceremony("transfer_passkey", "create", options.public_key);
+  return finishCeremony("transfer_passkey", started, true, async (credential) => {
+    const output = prfOutput(credential);
+    if (!output) {
+      throw prfMissing("このパスキーはPRFに対応していません。古いパスキーは無効化していません。");
+    }
+    const salt = randomBytes(32);
+    const nonce = randomBytes(12);
+    const wrapped = await wrapStorageKey({
+      prfOutput: output,
+      kdfSalt: salt,
+      storageKey,
+      nonce,
+      userHandleB64: options.user_handle,
+      credentialIdB64: credential.id,
+      dataKeyId: options.data_key_id,
+    });
+    return api("/api/v1/transfer/passkey/verify", {
+      method: "POST",
+      headers,
+      body: {
+        credential: credentialJson(credential),
+        envelope: {
+          prf_input: options.prf_input,
+          kdf_salt: bytesToB64url(salt),
+          wrapped_key: bytesToB64url(wrapped),
+          nonce: bytesToB64url(nonce),
+          kdf_version: 1,
+          crypto_version: 1,
+        },
       },
-    },
+    });
   });
 }
 
 export async function login() {
   const options = await api("/api/v1/auth/login/options", { method: "POST", body: {} });
-  const credential = await navigator.credentials.get({ publicKey: publicKeyRequest(options.public_key) });
-  return api("/api/v1/auth/login/verify", { method: "POST", body: { credential: credentialJson(credential) } });
+  const started = await ceremony("login", "get", options.public_key);
+  return finishCeremony("login", started, false, (credential) => api("/api/v1/auth/login/verify", {
+    method: "POST", body: { credential: credentialJson(credential) },
+  }));
 }
 
-export async function unlock() {
+// 鍵の解除。同じページで同時に呼ばれたとき（ボタンの連打、詳細を開く操作と重なったときなど）は、
+// 進行中の1回の結果を共有する。パスキーの確認は1回だけ出る。
+let unlockInFlight = null;
+
+export function unlock() {
+  if (!unlockInFlight) {
+    unlockInFlight = unlockOnce().finally(() => { unlockInFlight = null; });
+  }
+  return unlockInFlight;
+}
+
+async function unlockOnce() {
+  const epoch = vaultEpoch;
   const options = await api("/api/v1/auth/unlock/options", { method: "POST", body: {} });
-  const credential = await navigator.credentials.get({ publicKey: publicKeyRequest(options.public_key) });
-  const output = prfOutput(credential);
-  if (!output || !options.envelope) {
-    throw new Error("鍵を解除できません。PRFに対応した、登録時と同じパスキーを使ってください。");
-  }
-  const envelope = options.envelope;
-  const storageKey = await unwrapStorageKey({
-    prfOutput: output,
-    kdfSalt: b64urlToBytes(envelope.kdf_salt),
-    wrappedKey: b64urlToBytes(envelope.wrapped_key),
-    nonce: b64urlToBytes(envelope.nonce),
-    userHandleB64: bytesToB64url(new Uint8Array(credential.response.userHandle)),
-    credentialIdB64: credential.id,
-    dataKeyId: envelope.data_key_id,
-  });
-  const session = await api("/api/v1/auth/session");
-  let bundleObject = null;
-  if (options.key_bundle) {
-    const opened = await decryptBundle({
-      storageKey,
+  const started = await ceremony("unlock", "get", options.public_key);
+  const opened = await finishCeremony("unlock", started, true, async (credential) => {
+    const output = prfOutput(credential);
+    if (!output || !options.envelope) {
+      throw prfMissing("鍵を解除できません。PRFに対応した、登録時と同じパスキーを使ってください。");
+    }
+    const envelope = options.envelope;
+    const storageKey = await openWrappedKey({
+      prfOutput: output,
+      kdfSalt: b64urlToBytes(envelope.kdf_salt),
+      wrappedKey: b64urlToBytes(envelope.wrapped_key),
+      nonce: b64urlToBytes(envelope.nonce),
+      userHandleB64: bytesToB64url(new Uint8Array(credential.response.userHandle)),
+      credentialIdB64: credential.id,
       dataKeyId: envelope.data_key_id,
-      revision: options.key_bundle.revision,
-      nonce: b64urlToBytes(options.key_bundle.nonce),
-      ciphertext: b64urlToBytes(options.key_bundle.ciphertext),
-    });
-    bundleObject = JSON.parse(new TextDecoder().decode(opened));
+    }, "鍵を解除できません。登録時と同じパスキーを使ってください。");
+    const session = await api("/api/v1/auth/session");
+    let bundleObject = null;
+    if (options.key_bundle) {
+      const bundleBytes = await decryptBundle({
+        storageKey,
+        dataKeyId: envelope.data_key_id,
+        revision: options.key_bundle.revision,
+        nonce: b64urlToBytes(options.key_bundle.nonce),
+        ciphertext: b64urlToBytes(options.key_bundle.ciphertext),
+      });
+      bundleObject = JSON.parse(new TextDecoder().decode(bundleBytes));
+    }
+    await api("/api/v1/auth/unlock/verify", { method: "POST", body: { credential: credentialJson(credential) } });
+    let receive = null;
+    if (bundleObject) {
+      receive = {
+        publicKey: b64urlToBytes(bundleObject.receive.publicKey),
+        privateKey: b64urlToBytes(bundleObject.receive.privateKey),
+        keyId: bundleObject.receive.keyId || null,
+      };
+      const keys = await api(`/api/v1/encryption-keys/${session.user_id}`);
+      const active = keys.keys.find((item) => item.status === "active");
+      if (active) receive.keyId = active.id;
+    }
+    return { storageKey, dataKeyId: envelope.data_key_id, userId: session.user_id, receive };
+  });
+  // 解除の途中でログアウトしたときは、遅れて終わった解除の結果を鍵として置かない。
+  if (epoch !== vaultEpoch) {
+    opened.storageKey.fill(0);
+    opened.receive?.privateKey.fill(0);
+    throw supersededError();
   }
-  await api("/api/v1/auth/unlock/verify", { method: "POST", body: { credential: credentialJson(credential) } });
-  vault.storageKey = storageKey;
-  vault.dataKeyId = envelope.data_key_id;
-  vault.userId = session.user_id;
-  if (bundleObject) {
-    rememberBundle(bundleObject, null);
-    const keys = await api(`/api/v1/encryption-keys/${session.user_id}`);
-    const active = keys.keys.find((item) => item.status === "active");
-    if (active) vault.receiveKeyId = active.id;
+  // 途中で失敗したときに半分だけ解除された状態を残さないよう、すべてそろってから一度に置く。
+  wipeVault();
+  vault.storageKey = opened.storageKey;
+  vault.dataKeyId = opened.dataKeyId;
+  vault.userId = opened.userId;
+  if (opened.receive) {
+    vault.receivePublic = opened.receive.publicKey;
+    vault.receivePrivate = opened.receive.privateKey;
+    vault.receiveKeyId = opened.receive.keyId;
   }
   return { ok: true };
 }
 
+// ログアウト。サーバーのセッションを失効させる前に、まずこのページの鍵を捨てる
+// （通信に失敗しても、鍵がページに残らないようにする。サーバー側の失効とは別の処理として扱う）。
 export async function logout() {
-  const result = await api("/api/v1/auth/logout", { method: "POST", body: {} });
-  vault.storageKey = null;
-  vault.dataKeyId = null;
-  vault.userId = null;
-  vault.receivePrivate = null;
-  vault.receivePublic = null;
-  vault.receiveKeyId = null;
-  return result;
+  wipeVault();
+  return api("/api/v1/auth/logout", { method: "POST", body: {} });
 }
 
 export async function saveAnswerDocument(items, expectedRevision) {

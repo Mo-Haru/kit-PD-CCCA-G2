@@ -73,6 +73,8 @@ export function bindAnswersPage(root, api = client) {
   // 保存済みでも、この画面の選択肢にない回答。保存のときは、元の値を残す。
   let kept = {};
   let previous = {};
+  // わたしノートの「書き直す」から来たときに開く質問（URLの#以降が指す要素）。
+  let landing = null;
 
   function show(text, error = false) { notify(root, node("status"), text, error); }
   function saved(text) { node("saveMessage").textContent = text; }
@@ -126,6 +128,9 @@ export function bindAnswersPage(root, api = client) {
     show("回答の暗号化を解除しています…");
     await api.unlock();
     await load();
+    // 解除ボタンはページの先頭にあり、押すと画面が先頭へ戻る。わたしノートの「書き直す」から来たときは、
+    // 解除して読み込んだあと、その質問の位置へもう一度移る。
+    landing?.scrollIntoView?.({ block: "start" });
   }
 
   for (const box of root.querySelectorAll(".answer-checkbox")) {
@@ -205,6 +210,7 @@ export function bindAnswersPage(root, api = client) {
   const targetPage = target ? pages.findIndex(element => element.contains(target)) : -1;
   showPage(Math.max(targetPage, 0));
   target?.scrollIntoView?.({ block: "start" });
+  landing = target;
   sync();
   return run(async () => {
     const session = await api.api("/api/v1/auth/session");
@@ -214,9 +220,13 @@ export function bindAnswersPage(root, api = client) {
       show("ログインすると、回答を暗号化して保存できます。");
       return;
     }
-    // 開いたらすぐ、パスキーの確認（解除）を始める。取り消したときは、ボタンで続ける。
-    if (api.getUnlockState().unlocked) await load();
-    else await unlockAndLoad();
+    if (api.getUnlockState().unlocked) {
+      await load();
+      return;
+    }
+    // 開いた直後には、パスキーの確認を自動で始めない。利用者がボタンを押したときに始める。
+    // （iOSなどでは、利用者の操作から始まっていないパスキーの確認が断られることがあるため）
+    show("回答は暗号化されています。「回答の暗号化を解除」を押すと、パスキーで解除して読み込みます。");
   });
 }
 

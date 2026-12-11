@@ -2,7 +2,14 @@
 
 from flask import Blueprint
 
-from app.services import answer_service, auth_service, family_service, qr_service, transfer_service
+from app.services import (
+    answer_service,
+    auth_service,
+    diagnostics_service,
+    family_service,
+    qr_service,
+    transfer_service,
+)
 from app.services.support import finish, json_body
 
 bp = Blueprint("protection_api", __name__)
@@ -95,6 +102,13 @@ def encryption_key():
 @bp.get("/api/v1/encryption-keys/<user_id>")
 def encryption_keys(user_id):
     return _ok(auth_service.list_encryption_keys(user_id))
+
+
+@bp.post("/api/v1/diagnostics/client-events")
+def client_event():
+    # ログイン前のページ（ホームなど）の失敗も記録するため、CSRFを免除している（app/__init__.py）。
+    # 決まった値しか受け付けず、利用者の状態は変えない。回数は接続元ごとに制限する。
+    return _ok(diagnostics_service.record_client_event(json_body()), 202)
 
 
 @bp.get("/api/v1/answers/contract")

@@ -341,10 +341,11 @@ def finish_target_passkey(body: dict) -> dict:
     token_hash = row.target_token_hash
     user = db.session.get(User, row.user_id)
     from app.services.support import consume_challenge
-    challenge = consume_challenge("add_passkey", user_id=user.id)
+    credential = _credential(body)
+    # 移行先の登録はログインセッションの外（移行トークン）で行う。移行IDで手続きを照合する。
+    challenge = consume_challenge("add_passkey", credential=credential, user_id=user.id)
     if challenge.request_options.get("migration_id") != row.id:
         fail("migration_state", 409, "移行の手続きとパスキー登録が一致しません。")
-    credential = _credential(body)
     verified = _verify_registration(credential, challenge.challenge)
     if db.session.query(PasskeyCredential).filter_by(credential_id=verified.credential_id).first():
         fail("credential_exists", 409, "このパスキーはすでに登録されています。", actor_id=user.id)
