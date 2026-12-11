@@ -39,11 +39,32 @@ async function person(browser, name) {
 }
 
 async function statusText(page) {
-  return page.evaluate(() => {
-    const alert = document.querySelector("#site-alert");
-    if (alert && !alert.hidden) return document.querySelector("#site-alert-text").textContent || "";
-    return document.querySelector("#status")?.textContent || "";
-  });
+  // ロック（PR2）で画面を読み込み直している途中は、評価が中断されることがある。少し待って読み直す。
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      return await page.evaluate(() => {
+        const alert = document.querySelector("#site-alert");
+        if (alert && !alert.hidden) return document.querySelector("#site-alert-text").textContent || "";
+        return document.querySelector("#status")?.textContent || "";
+      });
+    } catch (_error) {
+      await page.waitForTimeout(300);
+    }
+  }
+  return "";
+}
+
+// 表示欄（#status）に、期待する文言が出るまで待つ。ロックでの読み込み直しをまたいでも待ち続ける。
+async function waitStatusAcrossReload(page, pattern, timeout = 15000) {
+  const until = Date.now() + timeout;
+  while (Date.now() < until) {
+    try {
+      const text = await page.evaluate(() => document.querySelector("#status")?.textContent || "");
+      if (pattern.test(text)) return text;
+    } catch (_error) { /* 読み込み直しの途中 */ }
+    await page.waitForTimeout(300);
+  }
+  return "";
 }
 
 // 開いた直後は自動で解除しない（PR1）。「回答の暗号化を解除」が押せるようになったら押して、解除を始める。
@@ -275,6 +296,173 @@ async function lineCallback(body, signature) {
   record(S4, "署名つきの確認用の要求（イベントなし）に200を返す", (await lineCallback(empty)) === 200);
   record(S4, "署名が違う要求は400で断る", (await lineCallback(empty, "invalid")) === 400);
   record(S4, "署名のない要求は400で断る", (await lineCallback(empty, null)) === 400);
+
+  // ── 5. 回答の画面：ロック時の入力の扱い、壊れたURL、確認の一覧 ──
+  // PR #19 は「ログインが切れても入力を残し、本人確認し直して保存する」ことを確かめていたが、
+  // PR2 の仕様（方針A、2026-12-11）を優先し、ロック（ほかのタブでのログアウトを含む）では入力途中の回答も
+  // 消えること、保存済みの回答は残ることを確かめる（docs/worklog/2026-12-11-pr19-integration.md）。
+  const S5 = "5 回答の画面の例外";
+  const SAVED_TEXT = "ログアウトの前に保存した文章";
+  const UNSAVED_TEXT = "保存していない入力の文章";
+  await openAnswers(A.page, "#%E0%A4%A");
+  record(S5, "#以降が壊れたURLでも、1ページ目から入力できる",
+    !(await A.page.isDisabled("#acp-fields")) && await A.page.isVisible("#page1"), await statusText(A.page));
+  await A.page.click("#checkAnswers");
+  await choose(A.page, 3, "旅行や外出");
+  record(S5, "回答を変えると、前に出した「あなたの回答」の一覧を隠す", await A.page.isHidden("#resultArea"));
+  await A.page.fill("#freeText", SAVED_TEXT);
+  await A.page.click("#saveAnswers");
+  await A.page.waitForFunction(() => document.querySelector("#saveMessage").textContent === "回答を保存しました。", null, { timeout: 10000 }).catch(() => {});
+  await A.page.fill("#freeText", UNSAVED_TEXT);
+  // 別のタブでログアウトする。
+  const other = await A.context.newPage();
+  await other.goto(`${BASE}/account`);
+  await other.waitForFunction(() => !document.querySelector("#logout").disabled && !document.querySelector("#logout").hidden);
+  await other.click("#logout");
+  await other.waitForFunction(async () => !(await (await fetch("/api/v1/auth/session")).json()).authenticated);
+  await other.close();
+  // このタブは、タブ間の知らせでロックし、表示を消して読み込み直す。
+  await A.page.waitForFunction(() => Boolean(document.querySelector("#lock-notice")), null, { timeout: 15000 }).catch(() => {});
+  const lost = await A.page.evaluate(() => ({
+    notice: document.querySelector("#lock-notice")?.textContent || "",
+    free: document.querySelector("#freeText")?.value ?? null,
+    disabled: document.querySelector("#acp-fields")?.disabled ?? null,
+  }));
+  record(S5, "ほかのタブでログアウトすると、入力途中の回答も含めて表示を消し、理由を出す（方針A）",
+    lost.notice.includes("ログアウト") && lost.free === "" && lost.disabled === true, JSON.stringify(lost));
+  await A.page.goto(`${BASE}/auth`);
+  await A.page.waitForFunction(() => !document.querySelector("#login").disabled);
+  await A.page.click("#login");
+  await A.page.waitForURL(`${BASE}/`, { timeout: 20000 });
+  await openAnswers(A.page);
+  record(S5, "ログインし直して解除すると、保存済みの回答は残っている（保存していない入力は戻らない）",
+    await A.page.inputValue("#freeText") === SAVED_TEXT, await statusText(A.page));
+  // タブ間の知らせが届かず、サーバーだけでログインが切れた場合：保存しようとした時点でサーバーの拒否でロックし、
+  // PR #19 のやり直しの表示（入力を画面に残す）にはならない（方針A：ロック後に平文を残さない）。
+  await A.page.fill("#freeText", UNSAVED_TEXT);
+  await A.page.evaluate(() => fetch("/api/v1/auth/logout", {
+    method: "POST", credentials: "same-origin",
+    headers: { "X-CSRF-Token": decodeURIComponent((document.cookie.match(/(?:^|; )wn_csrf=([^;]+)/) || [])[1] || ""), Accept: "application/json" },
+  }));
+  // 入力（fill）で送られる操作の記録が先にサーバーに断られると、保存を押す前にロックしていることがある
+  // （ログアウト後の最初の通信でロックする。どちらでも、平文を残さないことを確かめる）。
+  await A.page.click("#saveAnswers", { timeout: 3000 }).catch(() => {});
+  await A.page.waitForFunction(() => Boolean(document.querySelector("#lock-notice")), null, { timeout: 15000 }).catch(() => {});
+  await A.page.waitForLoadState("load").catch(() => {});
+  const silent = await A.page.evaluate(() => ({
+    notice: document.querySelector("#lock-notice")?.textContent || "",
+    free: document.querySelector("#freeText")?.value ?? null,
+    recovery: document.querySelector("#unlock-here")?.textContent.includes("もう一度本人確認") || false,
+    body: document.querySelector("#main").textContent.includes("保存していない入力の文章"),
+  }));
+  record(S5, "サーバーだけでログインが切れても、次の通信（保存、または入力による操作の記録）でロックし、入力を残すやり直しにはならない",
+    silent.notice !== "" && silent.free === "" && !silent.recovery && !silent.body, JSON.stringify(silent));
+  await A.page.goto(`${BASE}/auth`);
+  await A.page.waitForFunction(() => !document.querySelector("#login").disabled);
+  await A.page.click("#login");
+  await A.page.waitForURL(`${BASE}/`, { timeout: 20000 });
+  await openAnswers(A.page);
+  record(S5, "そのあとも、保存済みの回答は残っている", await A.page.inputValue("#freeText") === SAVED_TEXT, await statusText(A.page));
+
+  // ── 6. 画面を開いた直後のメニュー、端末移行の完了の表示 ──
+  const S6 = "6 メニューと端末移行";
+  await A.page.addInitScript(() => {
+    window.__menuMax = 0;
+    const started = performance.now();
+    const tick = () => {
+      const menu = document.querySelector("#site-menu");
+      if (menu && getComputedStyle(menu).position === "fixed") window.__menuMax = Math.max(window.__menuMax, menu.getBoundingClientRect().right);
+      if (performance.now() - started < 800) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  await A.page.goto(`${BASE}/sharing`);
+  await A.page.waitForTimeout(900);
+  const menuMax = await A.page.evaluate(() => Math.round(window.__menuMax));
+  record(S6, "スマートフォン幅で開いた直後に、メニューが画面を覆って閉じる動きをしない", menuMax <= 0, `メニューの右端の最大 ${menuMax}px`);
+  await A.page.goto(`${BASE}/transfer`);
+  await A.page.click("#unlock-here");
+  await A.page.waitForFunction(() => document.querySelector("#lock-state").textContent.includes("解除されています"), null, { timeout: 15000 });
+  await A.page.click("#source-start");
+  await A.page.waitForFunction(() => document.querySelector("#source-id").textContent.trim().length > 10);
+  const migrationId = (await A.page.locator("#source-id").textContent()).trim();
+  // 移行の途中で、通常のログアウト（期限切れと同じ401）が起きても、移行IDを失わず、ログインし直すと続きを追える。
+  const logoutTab = await A.context.newPage();
+  await logoutTab.goto(`${BASE}/account`);
+  await logoutTab.waitForFunction(() => !document.querySelector("#logout").disabled && !document.querySelector("#logout").hidden);
+  await logoutTab.click("#logout");
+  await logoutTab.waitForFunction(async () => !(await (await fetch("/api/v1/auth/session")).json()).authenticated);
+  await logoutTab.close();
+  await A.page.waitForFunction(() => document.querySelector("#status").textContent.includes("ログインが終了しました"), null, { timeout: 10000 }).catch(() => {});
+  const paused = await A.page.evaluate(() => ({ kept: sessionStorage.getItem("wn-transfer-source"), status: document.querySelector("#status").textContent }));
+  record(S6, "移行の途中でログインが切れても、移行IDを残し、ログインし直す案内を出す",
+    paused.kept === migrationId && paused.status.includes("ログインし直して"), JSON.stringify(paused).slice(0, 160));
+  await A.page.reload();
+  await A.page.waitForFunction(() => document.querySelector("#status").textContent.includes("ログインが終了しました"), null, { timeout: 10000 }).catch(() => {});
+  record(S6, "ログインが切れたまま開き直しても、移行IDが残っている",
+    await A.page.evaluate(() => sessionStorage.getItem("wn-transfer-source")) === migrationId);
+  await A.page.click("#login-here");
+  await A.page.waitForFunction(() => document.querySelector("#status").textContent.includes("ログインしました"), null, { timeout: 15000 }).catch(() => {});
+  record(S6, "ログインし直すと、鍵を解除すれば続きを確認できると案内する", (await statusText(A.page)).includes("進行中の移行の続き"), await statusText(A.page));
+  await A.page.click("#unlock-here");
+  await A.page.waitForFunction(() => document.querySelector("#source-state").textContent.includes("started"), null, { timeout: 15000 }).catch(() => {});
+  record(S6, "鍵を解除すると、進行中の移行の状態をまた確認できる",
+    (await A.page.locator("#source-state").textContent()).includes("started"), `${await A.page.locator("#source-state").textContent()} / ${await statusText(A.page)}`);
+  // 鍵の解除が切れたとき（PR2：403 reauth_required）は、移行の状態を見るのを止め、2秒ごとの失敗の表示を続けない。
+  await A.page.evaluate(async () => {
+    const client = await import("/static/js/watashi/client.mjs");
+    await client.lockVault("manual");
+  }).catch(() => {}); // ロックでページを読み込み直すので、評価の途中で終わることがある
+  await A.page.waitForFunction(() => document.querySelector("#status")?.textContent.includes("鍵の解除が切れました"),
+    null, { timeout: 15000 }).catch(() => {});
+  let polls = 0;
+  const countPolls = (request) => {
+    if (request.method() === "GET" && request.url().endsWith(`/api/v1/transfer/${migrationId}`)) polls += 1;
+  };
+  A.page.on("request", countPolls);
+  await A.page.waitForTimeout(5000);
+  A.page.off("request", countPolls);
+  record(S6, "鍵の解除が切れると（403）、移行IDを残したまま状態を見るのを止め、解除を案内する",
+    (await statusText(A.page)).includes("鍵の解除が切れました") && polls === 0
+      && await A.page.evaluate(() => sessionStorage.getItem("wn-transfer-source")) === migrationId,
+    `polls=${polls} / ${await statusText(A.page)}`);
+  await A.page.click("#unlock-here");
+  await A.page.waitForFunction(() => document.querySelector("#source-state").textContent.includes("started"), null, { timeout: 15000 }).catch(() => {});
+  record(S6, "鍵を解除し直すと、移行の続きを確認できる", (await A.page.locator("#source-state").textContent()).includes("started"));
+  const fresh = await browser.newContext({ viewport: { width: 420, height: 1400 }, timezoneId: TIMEZONE });
+  const N = await fresh.newPage();
+  const freshCdp = await fresh.newCDPSession(N);
+  await freshCdp.send("WebAuthn.enable");
+  await freshCdp.send("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true,
+  } });
+  const waitStatus = (page, text) => page.waitForFunction(needle => document.querySelector("#status").textContent.includes(needle), text, { timeout: 20000 });
+  await N.goto(`${BASE}/transfer`);
+  await N.fill("#target-id", migrationId);
+  await N.click("#target-bind");
+  await waitStatus(N, "一致しています");
+  const code = await N.locator("#target-code").textContent();
+  await A.page.waitForFunction(expected => document.querySelector("#source-code").textContent === expected, code, { timeout: 10000 });
+  await A.page.fill("#typed-code", code);
+  await A.page.click("#source-approve");
+  await waitStatus(A.page, "鍵束を送りました");
+  await N.click("#target-finish");
+  await waitStatus(N, "新しいパスキーを登録しました");
+  await N.click("#login-here");
+  await waitStatus(N, "ログインしました");
+  await N.click("#target-confirm");
+  await waitStatus(N, "復号できました");
+  await N.click("#target-finalize");
+  await waitStatus(N, "移行を完了しました");
+  // 古い端末は、ログインの失効を知ると、鍵と表示を消して読み込み直す（PR2）。読み込み直したあとの表示を待つ。
+  await waitStatusAcrossReload(A.page, /ログインが終了しました|移行が完了しました/);
+  record(S6, "新しい端末で移行を完了すると、古い端末の画面にも終了が出る",
+    /ログインが終了しました|移行が完了しました/.test(await statusText(A.page)), await statusText(A.page));
+  await N.goto(`${BASE}/answers`);
+  await N.waitForFunction(() => !document.querySelector("#acp-fields").disabled, null, { timeout: 15000 });
+  record(S6, "新しい端末で、移行前の回答を読める", await N.inputValue("#freeText") === SAVED_TEXT);
+  await fresh.close();
 
   record("全体", "ページのスクリプトエラーがない", A.errors.length === 0, A.errors.join(" / "));
   fs.writeFileSync(`${OUT}/results.json`, JSON.stringify(results, null, 2));
