@@ -53,7 +53,10 @@ globalThis.fetch = async (path, options = {}) => {
       key_bundle: null,
     });
   }
-  if (path === "/api/v1/auth/session") return reply(200, { authenticated: true, user_id: userId });
+  if (path === "/api/v1/auth/session") {
+    if (server.loggedOut) return reply(200, { authenticated: false });
+    return reply(200, { authenticated: true, user_id: server.sessionUser || userId });
+  }
   if (path === "/api/v1/auth/unlock/verify") {
     for (const row of server.sessions.values()) row.active = false;
     const id = `ks-${++server.sequence}`;
@@ -68,6 +71,7 @@ globalThis.fetch = async (path, options = {}) => {
   }
   if (path === "/api/v1/auth/key-session/status") {
     if (server.statusFails) throw new TypeError("Load failed");
+    if (server.statusHangs) return new Promise(() => {}); // 応答が来ない（中断にも応じない）
     const row = server.sessions.get(body.key_session_id);
     return reply(200, row?.active ? { active: true, key_session: view(body.key_session_id, false) } : { active: false });
   }
@@ -303,6 +307,82 @@ function gate() {
   await settle();
   assert.equal(record, null, "記録を消す");
   assert.equal(server.sessions.get(id).active, false, "ロックの要求を送り直す");
+}
+
+// R10. 状態の確認の通信が終わらない：時間切れ（8秒）で「確かめられなかった」として鍵を捨て、処理を断る。
+{
+  shared.clear();
+  record = null;
+  const page = await openPage();
+  await page.unlock();
+  await new Promise((resolve) => setTimeout(resolve, 5100)); // 直前の確認から5秒を過ぎる
+  server.statusHangs = true;
+  const started = Date.now();
+  await assert.rejects(page.loadAnswerDocument());
+  server.statusHangs = false;
+  const waited = Date.now() - started;
+  assert.ok(waited >= 7500 && waited < 12000, `時間切れで打ち切る（${waited}ms）`);
+  assert.equal(page.getUnlockState().unlocked, false, "応答が来ないまま鍵を使える状態にしない");
+  assert.ok(record, "保存した解除状態は残す（サーバーが有効と答えれば、あとで戻せる）");
+  assert.equal(await page.restoreUnlock(), true);
+}
+
+// R11. localStorage が使えない：ロック済みの印を残せないので、解除状態を保存しない（メモリだけで鍵を持つ）。
+{
+  shared.clear();
+  record = null;
+  const saved = globalThis.localStorage;
+  globalThis.localStorage = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); }, removeItem() {} };
+  const page = await openPage();
+  await page.unlock();
+  await settle();
+  assert.equal(page.getUnlockState().unlocked, true, "このページでは使える");
+  assert.equal(record, null, "保存しない");
+  const next = await openPage();
+  assert.equal(await next.restoreUnlock(), false, "画面を移ったら、もう一度解除が要る");
+  globalThis.localStorage = saved;
+}
+
+// R12. 保存したあとで印が書けなくなった（容量不足など）：ロックでは、このブラウザの記録を全部消す。
+//      印が読めないときは、記録が残っていても戻さない（安全側）。
+{
+  shared.clear();
+  record = null;
+  const page = await openPage();
+  await page.unlock();
+  const id = record.keySessionId;
+  const saved = globalThis.localStorage;
+  globalThis.localStorage = { getItem: saved.getItem, setItem() { throw new Error("quota"); }, removeItem: saved.removeItem };
+  server.lockFails = true;
+  await page.lockVault("manual", { reloadPage: false });
+  server.lockFails = false;
+  globalThis.localStorage = saved;
+  assert.equal(record, null, "印を残せなかったので、記録を全部消した");
+  assert.equal(server.sessions.get(id).active, true, "ロックの要求は届かなかった");
+  // 記録が残っていて、印が読めない場合も戻さない。
+  record = null;
+  const writer = await openPage();
+  await writer.unlock();
+  globalThis.localStorage = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); }, removeItem() {} };
+  const reader = await openPage();
+  assert.equal(await reader.restoreUnlock(), false, "印を読めないときは戻さない");
+  globalThis.localStorage = saved;
+}
+
+// R13. サーバー側だけでログインが切れた（タブ間の知らせが届かない）：ログイン状態の確認で未ログインと分かったら、
+//      このページの鍵を捨てる（回答の画面は、保存の前にこの確認をする。PR #19 のやり直しで平文を残さない）。
+for (const change of [{ loggedOut: true }, { sessionUser: "someone-else" }]) {
+  shared.clear();
+  record = null;
+  const page = await openPage();
+  await page.unlock();
+  Object.assign(server, change);
+  const session = await page.api("/api/v1/auth/session");
+  server.loggedOut = false;
+  server.sessionUser = null;
+  assert.equal(page.getUnlockState().unlocked, false, `${JSON.stringify(change)}：鍵を捨てる`);
+  assert.equal(record, null, "保存した解除状態も消す");
+  assert.ok(session, "確認の結果は、そのまま返す");
 }
 
 console.log("Client races passed");

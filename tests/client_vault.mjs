@@ -6,6 +6,13 @@ import { encryptBundle, encryptDocument, generateHpkeKeyPair, wrapStorageKey } f
 
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 globalThis.document = { cookie: "wn_csrf=token", querySelector() { return null; } };
+// ロック済みの印を残す localStorage（これが使えない環境では、解除状態を保存しない）。
+const localData = new Map();
+globalThis.localStorage = {
+  getItem: (key) => (localData.has(key) ? localData.get(key) : null),
+  setItem: (key, value) => localData.set(key, String(value)),
+  removeItem: (key) => localData.delete(key),
+};
 
 // ---- 鍵と、すでに保存されている暗号文（既存の利用者のデータ） ----
 const storageKey = random(32);
